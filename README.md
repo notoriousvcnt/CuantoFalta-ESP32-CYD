@@ -1,1 +1,76 @@
 # CuantoFalta-ESP32-CYD
+
+Muestra en una ESP32-CYD (ESP32-2432S028, pantalla táctil) el tiempo estimado de llegada de buses del sistema Red (Santiago, Chile) a uno o más paraderos.
+
+## Cómo funciona
+
+El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin intermediario:
+
+1. `GET https://www.red.cl/planifica-tu-viaje/cuando-llega/?codsimt=<paradero>`: se lee la página en streaming y se captura solo el token (`$jwt = '<base64>'`).
+2. Se decodifica el base64 y se obtiene un JWT (dura aproximadamente 1 hora; se reutiliza 45 min).
+3. `GET https://www.red.cl/predictorPlus/prediccion?t=<jwt>&codsimt=<paradero>` devuelve un JSON con los próximos 2 buses de cada recorrido (por ejemplo `"Entre 5 Y 9 min"` o `"Mas de 56 min"`).
+
+> El endpoint no está documentado ni es oficial: puede cambiar sin aviso.
+
+## Decisiones de diseño
+
+- **Configuración (WiFi, paraderos, recorridos):** en NVS, a través de un portal en la pantalla táctil. Se abre al primer arranque, o manteniendo pulsada la pantalla.
+- **Versión del esquema de NVS (`schema_ver`):** al arrancar, el firmware migra la configuración si es de una versión anterior (las claves nuevas se escriben primero y `schema_ver` se sube al final, para tolerar cortes de energía).
+- **Actualizaciones:** por USB o por OTA. Ambas conservan el NVS, salvo que se borre toda la flash.
+- **OTA sin contraseña:** aceptable para uso personal en red doméstica; cualquiera en la misma WiFi podría reflashear la placa.
+- **Interacción:** un toque cambia al siguiente paradero; mantener pulsado abre la configuración.
+- **Fallos:** si falla la consulta o el WiFi, se muestra el último ETA con su antigüedad (guardado en RAM).
+
+## Diagrama de flujo
+
+```mermaid
+flowchart TD
+    A([Encendido]) --> B[Leer configuración<br/>desde NVS]
+    B --> S{"¿schema_ver<br/>coincide con<br/>la versión del firmware?"}
+    S -- "No, menor" --> S1[Migrar en orden<br/>v1→v2, v2→v3...<br/>escribir claves nuevas<br/>y subir schema_ver al final]
+    S1 --> C0
+    S -- Sí --> C0{"¿Hay WiFi y al menos<br/>un paradero guardados?"}
+    S -- "No, mayor" --> S2[Aviso: configuración de un<br/>firmware más nuevo<br/>→ reconfigurar] --> P
+
+    C0 -- No --> P
+    C0 -- Sí --> D[Conectar a WiFi]
+
+    P["Modo configuración<br/>red WiFi propia de la placa<br/>+ portal en pantalla táctil"]
+    P --> P1[Ingresar WiFi,<br/>paraderos y recorridos]
+    P1 --> P2[("Guardar en NVS<br/>con schema_ver actual")]
+    P2 --> D
+
+    D --> D1{¿Conectó?}
+    D1 -- No --> E["Pantalla: 'sin WiFi'<br/>+ último ETA con antigüedad"]
+    E --> D
+    D1 -- Sí --> F["Habilitar OTA por WiFi<br/>sin contraseña"]
+    F --> G
+
+    subgraph LOOP ["Ciclo principal, cada 30 s"]
+        G{"¿Token JWT vigente?<br/>menos de 45 min"}
+        G -- No --> H["GET página de Red<br/>leer en streaming hasta $jwt<br/>decodificar base64"]
+        H --> H1{¿Token obtenido?}
+        H1 -- No --> X
+        H1 -- Sí --> I
+        G -- Sí --> I["GET predictorPlus/prediccion<br/>t=JWT y codsimt=paradero actual<br/>filtrar JSON"]
+        I --> J{¿Respuesta válida?}
+        J -- "No, token no era nuevo" --> K[Descartar token] --> H
+        J -- "No, token era nuevo" --> X
+        J -- Sí --> L["Por cada recorrido elegido:<br/>codigorespuesta = 00?<br/>'Entre 5 Y 9 min' → rango<br/>'Mas de 56 min' → 56 o más"]
+        L --> M[("Guardar último ETA<br/>y hora, en RAM")]
+        M --> N[Dibujar ETA en pantalla]
+    end
+
+    X["Mostrar último ETA con aviso<br/>y antigüedad: 'hace N min'"] --> W
+    N --> W["Esperar 30 s<br/>escuchando la pantalla táctil"]
+    W --> T{¿Toque?}
+    T -- "Toque corto" --> U[Siguiente paradero] --> G
+    T -- "Mantener pulsado" --> P
+    T -- "Sin toque" --> G
+
+    OTA(["Llega actualización OTA<br/>en cualquier momento"]) -.-> R[Reinicio con firmware nuevo<br/>NVS se conserva] -.-> A
+```
+
+## Estado
+
+Diseño aprobado. El sketch en `firmware/red_eta/` es un prototipo de la consulta a Red (solo salida por Serial); aún no implementa pantalla, portal de configuración, NVS ni OTA.
