@@ -80,4 +80,12 @@ flowchart TD
 
 ## Estado
 
-Diseño aprobado. El sketch en `firmware/red_eta/` es un prototipo de la consulta a Red (solo salida por Serial); aún no implementa pantalla, portal de configuración, NVS ni OTA.
+Diseño aprobado. Hoy el repo contiene una **prueba de concepto mínima** (`src/main.cpp`): conecta a WiFi, consulta el ETA a Red y lo muestra en la pantalla. Aún no implementa toque, portal de configuración, NVS ni OTA.
+
+### Probar la prueba de concepto
+
+1. Edita en `platformio.ini` (sección `build_flags`): `WIFI_SSID`, `WIFI_PASS`, `STOP_CODE` (paradero), `BUS_SERVICE` (recorrido; `""` muestra todos) y `POLL_SECONDS`. No hagas commit con credenciales reales.
+2. Conecta la placa por USB y ejecuta `pio run -t upload`; para ver los logs, `pio device monitor`.
+3. Si la pantalla sale en blanco o con colores raros, ajusta el driver o agrega `-D TFT_INVERSION_ON` (ver comentarios en `platformio.ini`).
+
+Compila con PlatformIO (`espressif32@6.13.0`); uso estimado: RAM 14 %, flash 70 % de la partición de app. **No se ha probado todavía en la placa.**
