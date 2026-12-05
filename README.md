@@ -23,6 +23,11 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ## Diagrama de flujo
 
+![Diagrama de flujo del sistema](docs/flujo.png)
+
+<details>
+<summary>Fuente editable (Mermaid). Si se modifica, hay que regenerar <code>docs/flujo.png</code>.</summary>
+
 ```mermaid
 flowchart TD
     A([Encendido]) --> B[Leer configuración<br/>desde NVS]
@@ -70,6 +75,8 @@ flowchart TD
 
     OTA(["Llega actualización OTA<br/>en cualquier momento"]) -.-> R[Reinicio con firmware nuevo<br/>NVS se conserva] -.-> A
 ```
+
+</details>
 
 ## Estado
 
