@@ -137,7 +137,6 @@ Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈15 %, flash �
 - OTA sin contraseña.
 - Página de flasheo y configuración, y workflow de publicación.
 
-**Probado:** compilación del firmware y la página (con un puerto serie simulado en un Chromium sin placa).
-**No probado todavía en la placa:** pantalla, WiFi, consulta real, toque, OTA, flasheo con ESP Web Tools ni la publicación en Pages.
+**Probado en la placa:** pantalla, WiFi, consulta real a Red, toque, configuración desde la web, flasheo con ESP Web Tools, OTA y publicación en GitHub Pages. La página también se probó en un Chromium sin placa, con un puerto serie simulado.
 
 Pendiente: portal de configuración táctil (mantener pulsado), validación del certificado TLS (hoy `setInsecure`).
