@@ -14,11 +14,12 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ## Decisiones de diseño
 
-- **Configuración (WiFi, paraderos, recorridos):** en NVS, a través de un portal en la pantalla táctil. Se abre al primer arranque, o manteniendo pulsada la pantalla.
+- **Configuración (WiFi y hasta 5 paraderos, cada uno con su recorrido opcional):** en NVS. Se envía por USB desde una página web (Web Serial) como una línea JSON; al guardar, la placa se reinicia.
 - **Versión del esquema de NVS (`schema_ver`):** al arrancar, el firmware migra la configuración si es de una versión anterior (las claves nuevas se escriben primero y `schema_ver` se sube al final, para tolerar cortes de energía).
-- **Actualizaciones:** por USB o por OTA. Ambas conservan el NVS, salvo que se borre toda la flash.
+- **Flasheo desde la web:** [ESP Web Tools](https://esphome.github.io/esp-web-tools/). El manifiesto escribe solo bootloader, particiones, `boot_app0` y firmware, sin tocar la zona NVS: reflashear por USB conserva la configuración.
+- **Actualizaciones:** por USB (página web o `pio run -t upload`) o por OTA (`pio run -e cyd_ota -t upload`). Ambas conservan el NVS, salvo que se borre toda la flash.
 - **OTA sin contraseña:** aceptable para uso personal en red doméstica; cualquiera en la misma WiFi podría reflashear la placa.
-- **Interacción:** un toque cambia al siguiente paradero; mantener pulsado abre la configuración.
+- **Interacción:** un toque cambia al siguiente paradero. Mantener pulsado (portal de configuración táctil) queda pendiente.
 - **Fallos:** si falla la consulta o el WiFi, se muestra el último ETA con su antigüedad (guardado en RAM).
 
 ## Diagrama de flujo
@@ -88,14 +89,55 @@ flowchart TD
 
 </details>
 
+## Protocolo serie (página web ↔ placa)
+
+Entrada: una línea JSON terminada en `\n`, a 115200 baudios.
+
+```json
+{"cmd":"info"}
+{"wifi":{"ssid":"MiRed","pass":"clave"},"stops":[{"code":"PA433","bus":"509"},{"code":"PC615","bus":""}]}
+```
+
+Salida: líneas que empiezan con `CFG:` seguidas de JSON (el resto del puerto serie son logs de depuración).
+
+```
+CFG:{"event":"ready","fw":"0.2","schema":1}      al arrancar
+CFG:{"ok":true,"restart":true}                    configuración guardada; la placa se reinicia
+CFG:{"ok":false,"error":"..."}                    configuración rechazada
+```
+
+Reglas: SSID de 1 a 32 caracteres; clave de hasta 63; de 1 a 5 paraderos; código de paradero y recorrido solo con letras y números (recorrido vacío = todos).
+
+## Página de flasheo y configuración
+
+`docs/index.html` (más `docs/manifest.json`) se publica en GitHub Pages con el workflow `.github/workflows/pages.yml`, que compila el firmware y arma el sitio. Para habilitarlo:
+
+1. En el repo: *Settings → Pages → Source = GitHub Actions*.
+2. El workflow corre al hacer push a `main` (o manualmente con *Run workflow*).
+3. Abre la página (`https://<usuario>.github.io/CuantoFalta-ESP32-CYD/`) en **Chrome o Edge** (escritorio o Android), conecta la placa por USB, pulsa *Flashear firmware* y luego completa el formulario.
+
+## Desarrollo local
+
+```
+pio run                    # compilar
+pio run -t upload          # flashear por USB
+pio device monitor         # ver logs
+pio run -e cyd_ota -t upload   # actualizar por WiFi
+```
+
+Si la pantalla sale en blanco o con colores raros, ajusta el driver o agrega `-D TFT_INVERSION_ON` (ver comentarios en `platformio.ini`).
+
 ## Estado
 
-Diseño aprobado. Hoy el repo contiene una **prueba de concepto mínima** (`src/main.cpp`): conecta a WiFi, consulta el ETA a Red y lo muestra en la pantalla. Aún no implementa toque, portal de configuración, NVS ni OTA.
+Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈15 %, flash ≈75 % de la partición de app):
 
-### Probar la prueba de concepto
+- WiFi, consulta a Red y pantalla.
+- Configuración en NVS con `schema_ver`, y protocolo serie con validación.
+- Hasta 5 paraderos; cambio con un toque (usa solo la línea PENIRQ del táctil).
+- OTA sin contraseña.
+- Página de flasheo y configuración, y workflow de publicación.
 
-1. Edita en `platformio.ini` (sección `build_flags`): `WIFI_SSID`, `WIFI_PASS`, `STOP_CODE` (paradero), `BUS_SERVICE` (recorrido; `""` muestra todos) y `POLL_SECONDS`. No hagas commit con credenciales reales.
-2. Conecta la placa por USB y ejecuta `pio run -t upload`; para ver los logs, `pio device monitor`.
-3. Si la pantalla sale en blanco o con colores raros, ajusta el driver o agrega `-D TFT_INVERSION_ON` (ver comentarios en `platformio.ini`).
+**Probado:** compilación del firmware y la página (con un puerto serie simulado en un Chromium sin placa).
+**No probado todavía en la placa:** pantalla, WiFi, consulta real, toque, OTA, flasheo con ESP Web Tools ni la publicación en Pages.
 
-Compila con PlatformIO (`espressif32@6.13.0`); uso estimado: RAM 14 %, flash 70 % de la partición de app. **No se ha probado todavía en la placa.**
+Pendiente: portal de configuración táctil (mantener pulsado), validación del certificado TLS (hoy `setInsecure`).

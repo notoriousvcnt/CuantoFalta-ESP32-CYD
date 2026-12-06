@@ -1,0 +1,51 @@
+name: Publicar página de flasheo
+
+# Compila el firmware y publica en GitHub Pages la página (docs/index.html)
+# junto con los binarios. Requiere: Settings > Pages > Source = "GitHub Actions".
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compilar firmware
+        run: |
+          pip install platformio
+          pio run -e cyd
+      - name: Armar sitio
+        run: |
+          mkdir -p site/firmware
+          cp docs/index.html site/
+          cp docs/manifest.json site/firmware/
+          cp .pio/build/cyd/bootloader.bin .pio/build/cyd/partitions.bin .pio/build/cyd/firmware.bin site/firmware/
+          cp ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin site/firmware/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
