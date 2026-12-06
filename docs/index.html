@@ -56,7 +56,7 @@
   <h2>Paraderos <small>(hasta 5; un toque en la pantalla cambia de uno a otro)</small></h2>
   <div id="stops"></div>
   <div class="row"><button id="add" type="button">+ Agregar paradero</button></div>
-  <small>Código del paradero: el que aparece en el letrero, por ejemplo PA433. Recorrido: por ejemplo 509; vacío = todos.</small>
+  <small>Código del paradero: el que aparece en el letrero, por ejemplo PA433. Recorridos: por ejemplo 509,506 (el código debe coincidir exacto: 506 no incluye 506v); vacío = todos.</small>
 
   <div class="row">
     <button id="send" class="primary" type="button">Conectar y enviar configuración</button>
@@ -78,25 +78,6 @@ function say(text, cls) { msgEl.textContent = text; msgEl.className = cls || '';
 
 if (!('serial' in navigator)) $('nosupport').hidden = false;
 
-// ---- Formulario de paraderos ------------------------------------------------
-function addStop(code = '', bus = '') {
-  if (document.querySelectorAll('.stop').length >= MAX_STOPS) return;
-  const div = document.createElement('div');
-  div.className = 'stop';
-  div.innerHTML =
-    '<div><label>Paradero</label><input class="code" maxlength="10" placeholder="PA433" autocapitalize="characters"></div>' +
-    '<div><label>Recorrido (opcional)</label><input class="bus" maxlength="8" placeholder="509"></div>' +
-    '<button type="button" class="del" aria-label="Quitar paradero">✕</button>';
-  div.querySelector('.code').value = code;
-  div.querySelector('.bus').value = bus;
-  div.querySelector('.del').onclick = () => {
-    if (document.querySelectorAll('.stop').length > 1) { div.remove(); refreshAdd(); }
-  };
-  $('stops').appendChild(div);
-  refreshAdd();
-}
-function refreshAdd() { $('add').disabled = document.querySelectorAll('.stop').length >= MAX_STOPS; }
-$('add').onclick = () => addStop();
 // ---- Formulario de redes WiFi (el orden de la lista es la prioridad) -----------
 const MAX_WIFI = 5;
 function renumber() {
@@ -137,10 +118,10 @@ function addStop(code = '', bus = '') {
   div.className = 'stop';
   div.innerHTML =
     '<div><label>Paradero</label><input class="code" maxlength="10" placeholder="PA433" autocapitalize="characters"></div>' +
-    '<div><label>Recorrido (opcional)</label><input class="bus" maxlength="8" placeholder="509"></div>' +
+    '<div><label>Recorridos (hasta 5, separados por coma)</label><input class="bus" maxlength="44" placeholder="509,506"></div>' +
     '<button type="button" class="del" aria-label="Quitar paradero">✕</button>';
   div.querySelector('.code').value = code;
-  div.querySelector('.bus').value = bus;
+  div.querySelector('.bus').value = Array.isArray(bus) ? bus.join(',') : bus;
   div.querySelector('.del').onclick = () => {
     if (document.querySelectorAll('.stop').length > 1) { div.remove(); refreshAdd(); }
   };
@@ -167,10 +148,11 @@ function buildConfig() {
   const stops = [];
   for (const el of document.querySelectorAll('.stop')) {
     const code = el.querySelector('.code').value.trim().toUpperCase();
-    const bus = el.querySelector('.bus').value.trim();
+    const buses = el.querySelector('.bus').value.split(',').map(x => x.trim()).filter(Boolean);
     if (!ALNUM(code, 2, 10)) throw new Error('Código de paradero inválido: "' + code + '" (solo letras y números).');
-    if (bus && !ALNUM(bus, 1, 8)) throw new Error('Recorrido inválido: "' + bus + '" (solo letras y números).');
-    stops.push({ code, bus });
+    if (buses.length > 5) throw new Error('Paradero ' + code + ': máximo 5 recorridos.');
+    for (const b of buses) if (!ALNUM(b, 1, 8)) throw new Error('Recorrido inválido: "' + b + '" (solo letras y números).');
+    stops.push({ code, buses });
   }
   if (!stops.length) throw new Error('Agrega al menos un paradero.');
   return { wifis, stops };
