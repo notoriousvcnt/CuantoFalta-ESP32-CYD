@@ -32,11 +32,11 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ```mermaid
 flowchart TD
-    subgraph WEB ["Página web (GitHub Pages, Chrome o Edge)"]
+    subgraph WEB ["Página web por USB (GitHub Pages, Chrome o Edge)"]
         W1[Usuario abre la página<br/>y conecta la placa por USB]
         W1 --> W2["Botón Flashear<br/>ESP Web Tools escribe el firmware"]
-        W2 --> W3["Formulario: hasta 5 redes WiFi<br/>en orden de prioridad,<br/>paraderos y recorridos"]
-        W3 --> W4["Enviar por serie una línea JSON<br/>lista de redes + lista de paraderos"]
+        W2 --> W3["Formulario: hasta 5 redes WiFi en orden<br/>de prioridad, paraderos y hasta 5<br/>recorridos por paradero"]
+        W3 --> W4["Enviar por serie una línea JSON<br/>redes + paraderos con sus recorridos"]
         W4 --> W5{"¿Placa responde ok?"}
         W5 -- No --> W6[Mostrar el error<br/>y permitir corregir] --> W3
         W5 -- Sí --> W7[Mostrar: configuración guardada]
@@ -44,13 +44,13 @@ flowchart TD
 
     A([Encendido]) --> B[Leer configuración<br/>desde NVS]
     B --> S{"¿schema_ver<br/>coincide con<br/>la versión del firmware?"}
-    S -- "No, menor" --> S1["Migrar en orden<br/>v1→v2: la red única ssid/pass<br/>pasa a la lista de redes, con 1 elemento<br/>escribir claves nuevas<br/>y subir schema_ver al final"]
+    S -- "No, menor" --> S1["Migrar en orden, escribiendo claves nuevas<br/>y subiendo schema_ver al final"]
     S1 --> C0
     S -- Sí --> C0{"¿Hay al menos una red WiFi<br/>y un paradero guardados?"}
     S -- "No, mayor" --> S2[Aviso: configuración de un<br/>firmware más nuevo<br/>→ reconfigurar] --> P
 
     C0 -- No --> P["Pantalla: 'Configura desde la web'<br/>escucha el puerto serie<br/>esperando el JSON"]
-    P --> P1{"¿JSON válido?<br/>1 a 5 redes y 1 a 5 paraderos<br/>acepta formato antiguo de una red"}
+    P --> P1{"¿JSON válido?<br/>1 a 5 redes, 1 a 5 paraderos,<br/>hasta 5 recorridos por paradero"}
     P1 -- No --> P2[Responder error<br/>con el motivo] --> P
     P1 -- Sí --> P3[("Guardar en NVS<br/>con schema_ver actual")]
     P3 --> P4[Responder ok y reiniciar] --> A
@@ -71,6 +71,8 @@ flowchart TD
         D5 -- No --> E["Pantalla: 'sin WiFi'<br/>+ último ETA con antigüedad<br/>esperar 5 s"]
         E --> D0
     end
+    D3 -. "Mantener pulsado 2 s" .-> Q1
+    E -. "Mantener pulsado 2 s" .-> Q1
 
     D4 -- Sí --> F["Habilitar OTA por WiFi<br/>sin contraseña"]
     F --> G
@@ -78,14 +80,14 @@ flowchart TD
     subgraph LOOP ["Ciclo principal, cada 30 s"]
         G{"¿Token JWT vigente?<br/>menos de 45 min"}
         G -- No --> H["GET página de Red<br/>leer en streaming hasta $jwt<br/>decodificar base64"]
-        H --> H1{¿Token obtenido?}
+        H --> H1{"¿Token obtenido?"}
         H1 -- No --> X
         H1 -- Sí --> I
         G -- Sí --> I["GET predictorPlus/prediccion<br/>t=JWT y codsimt=paradero actual<br/>filtrar JSON"]
         I --> J{¿Respuesta válida?}
         J -- "No, token no era nuevo" --> K[Descartar token] --> H
         J -- "No, token era nuevo" --> X
-        J -- Sí --> L["Por cada recorrido elegido:<br/>codigorespuesta = 00?<br/>'Entre 5 Y 9 min' → rango<br/>'Mas de 56 min' → 56 o más"]
+        J -- Sí --> L["Para cada recorrido configurado del paradero:<br/>servicios con ese código exacto<br/>sin recorridos configurados = todos<br/>codigorespuesta = 00? ETA como rango<br/>mostrar hasta 4 filas y '+N más'"]
         L --> M[("Guardar último ETA<br/>y hora, en RAM")]
         M --> N[Dibujar ETA en pantalla]
     end
@@ -96,8 +98,19 @@ flowchart TD
     T -- "Toque corto" --> U[Siguiente paradero] --> G
     T -- "JSON por serie desde la web" --> P1
     T -- "Se pierde el WiFi" --> D0
-    T -- "Mantener pulsado<br/>(portal táctil: pendiente)" --> V[Sin efecto por ahora]  --> G
+    T -- "Mantener pulsado 2 s" --> Q1
     T -- "Sin evento" --> G
+
+    subgraph PORTAL ["Portal de configuración en la placa"]
+        Q1["Crear red WiFi propia 'CuantoFalta-Config'<br/>con clave aleatoria<br/>Pantalla: nombre, clave y dirección 192.168.4.1"]
+        Q1 --> Q2["Servir desde la placa el formulario:<br/>redes, paraderos y recorridos"]
+        Q2 --> Q3{"¿Qué ocurre primero?"}
+        Q3 -- "Toque en pantalla<br/>o 5 min sin actividad" --> Q6[Cerrar el portal y reiniciar]
+        Q3 -- "Llega el formulario" --> Q4{"¿Válido?<br/>mismas reglas que por USB"}
+        Q4 -- No --> Q5[Mostrar el error<br/>en la página] --> Q2
+        Q4 -- Sí --> Q7[("Guardar en NVS")] --> Q8[Mostrar: guardado] --> Q6
+    end
+    Q6 --> A
 
     OTA(["Llega actualización OTA<br/>en cualquier momento"]) -.-> R[Reinicio con firmware nuevo<br/>NVS se conserva] -.-> A
 ```
