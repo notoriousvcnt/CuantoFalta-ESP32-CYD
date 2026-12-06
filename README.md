@@ -30,6 +30,16 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ```mermaid
 flowchart TD
+    subgraph WEB ["Página web (GitHub Pages, Chrome o Edge)"]
+        W1[Usuario abre la página<br/>y conecta la placa por USB]
+        W1 --> W2["Botón Flashear<br/>ESP Web Tools escribe el firmware"]
+        W2 --> W3["Formulario: WiFi,<br/>paraderos y recorridos"]
+        W3 --> W4["Enviar por serie una línea JSON<br/>wifi + lista de paraderos"]
+        W4 --> W5{"¿Placa responde ok?"}
+        W5 -- No --> W6[Mostrar el error<br/>y permitir corregir] --> W3
+        W5 -- Sí --> W7[Mostrar: configuración guardada]
+    end
+
     A([Encendido]) --> B[Leer configuración<br/>desde NVS]
     B --> S{"¿schema_ver<br/>coincide con<br/>la versión del firmware?"}
     S -- "No, menor" --> S1[Migrar en orden<br/>v1→v2, v2→v3...<br/>escribir claves nuevas<br/>y subir schema_ver al final]
@@ -37,14 +47,13 @@ flowchart TD
     S -- Sí --> C0{"¿Hay WiFi y al menos<br/>un paradero guardados?"}
     S -- "No, mayor" --> S2[Aviso: configuración de un<br/>firmware más nuevo<br/>→ reconfigurar] --> P
 
-    C0 -- No --> P
+    C0 -- No --> P["Pantalla: 'Configura desde la web'<br/>escucha el puerto serie<br/>esperando el JSON"]
+    P --> P1{"¿JSON válido?<br/>wifi y al menos un paradero"}
+    P1 -- No --> P2[Responder error<br/>con el motivo] --> P
+    P1 -- Sí --> P3[("Guardar en NVS<br/>con schema_ver actual")]
+    P3 --> P4[Responder ok] --> D
+
     C0 -- Sí --> D[Conectar a WiFi]
-
-    P["Modo configuración<br/>red WiFi propia de la placa<br/>+ portal en pantalla táctil"]
-    P --> P1[Ingresar WiFi,<br/>paraderos y recorridos]
-    P1 --> P2[("Guardar en NVS<br/>con schema_ver actual")]
-    P2 --> D
-
     D --> D1{¿Conectó?}
     D1 -- No --> E["Pantalla: 'sin WiFi'<br/>+ último ETA con antigüedad"]
     E --> D
@@ -67,11 +76,12 @@ flowchart TD
     end
 
     X["Mostrar último ETA con aviso<br/>y antigüedad: 'hace N min'"] --> W
-    N --> W["Esperar 30 s<br/>escuchando la pantalla táctil"]
-    W --> T{¿Toque?}
+    N --> W["Esperar 30 s<br/>escuchando pantalla táctil<br/>y puerto serie"]
+    W --> T{¿Evento?}
     T -- "Toque corto" --> U[Siguiente paradero] --> G
-    T -- "Mantener pulsado" --> P
-    T -- "Sin toque" --> G
+    T -- "JSON por serie desde la web" --> P1
+    T -- "Mantener pulsado<br/>(portal táctil: pendiente)" --> V[Sin efecto por ahora]  --> G
+    T -- "Sin evento" --> G
 
     OTA(["Llega actualización OTA<br/>en cualquier momento"]) -.-> R[Reinicio con firmware nuevo<br/>NVS se conserva] -.-> A
 ```
