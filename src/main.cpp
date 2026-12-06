@@ -15,31 +15,38 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoOTA.h>
+#include <WebServer.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include "mbedtls/base64.h"
+#include "portal_html.h"
 
 #ifndef POLL_SECONDS
 #define POLL_SECONDS 30
 #endif
 
-static const char*    FW_VERSION  = "0.3";
+static const char*    FW_VERSION  = "0.4";
 static const uint8_t  SCHEMA_VER  = 2;          // versión del esquema de NVS
 static const int      MAX_STOPS   = 5;
 static const int      MAX_WIFI    = 5;
+static const int      MAX_ROUTES  = 5;          // recorridos por paradero
 static const uint32_t WIFI_TRY_MS = 10000;      // máx. por red
 static const uint32_t WIFI_RETRY_MS = 5000;     // espera entre rondas sin conexión
 static const char*    HOST        = "www.red.cl";
 static const uint32_t POLL_MS     = (uint32_t)POLL_SECONDS * 1000UL;
 static const uint32_t TOKEN_TTL   = 45UL * 60 * 1000;
-static const int      MAX_ROWS    = 5;
+static const int      MAX_ROWS    = 4;          // filas de servicios en pantalla (la 5.ª pisaba la línea de estado)
 static const int      TOUCH_IRQ   = 36;         // XPT2046 PENIRQ de la CYD (activo en bajo)
 
 TFT_eSPI tft;
 
 // ---- Configuración (NVS) ----------------------------------------------------
-struct Stop   { String code; String bus; };
+// Un paradero y sus recorridos (coincidencia exacta con el código del servicio).
+// Sin recorridos (nb = 0) se muestran todos los servicios. En NVS se guardan como texto
+// separado por comas ("509,506"): el valor de un solo recorrido de versiones anteriores
+// es una lista de un elemento, así que no hace falta cambiar schema_ver.
+struct Stop   { String code; String buses[MAX_ROUTES]; int nb = 0; };
 struct Wifi   { String ssid; String pass; };
 // Las redes WiFi van en orden de prioridad (la primera es la preferida).
 struct Config { Wifi wifis[MAX_WIFI]; int nw = 0; Stop stops[MAX_STOPS]; int n = 0; };
@@ -50,9 +57,29 @@ int    g_cur = 0;                 // paradero que se muestra
 
 enum LoadResult { LOAD_OK, LOAD_EMPTY, LOAD_NEWER };
 
+static String joinRoutes(const Stop& s) {
+  String r;
+  for (int i = 0; i < s.nb; i++) { if (i) r += ","; r += s.buses[i]; }
+  return r;
+}
+
+static void splitRoutes(const String& csv, Stop& s) {
+  s.nb = 0;
+  int start = 0, len = (int)csv.length();
+  while (start <= len && s.nb < MAX_ROUTES) {
+    int c = csv.indexOf(',', start);
+    String part = (c < 0) ? csv.substring(start) : csv.substring(start, c);
+    part.trim();
+    if (part.length()) s.buses[s.nb++] = part;
+    if (c < 0) break;
+    start = c + 1;
+  }
+}
+
 // Esquema de NVS (namespace "cf"):
 //   v1: ver, ssid, pass, n, c0..c4, b0..b4
 //   v2: ver, nw, ws0..ws4, wp0..wp4, n, c0..c4, b0..b4   (ssid/pass pasan a la lista de redes)
+//       b0..b4 = recorridos separados por coma ("509,506"); vacío = todos
 //
 // Migraciones: se escriben primero las claves nuevas y "ver" se sube AL FINAL, así un corte
 // de energía a mitad de camino vuelve a ejecutar la migración sin dañar nada. Las claves
@@ -97,7 +124,7 @@ static LoadResult loadConfig() {
   if (n > MAX_STOPS) n = MAX_STOPS;
   for (int i = 0; i < n; i++) {
     g_cfg.stops[i].code = p.getString((String("c") + i).c_str(), "");
-    g_cfg.stops[i].bus  = p.getString((String("b") + i).c_str(), "");
+    splitRoutes(p.getString((String("b") + i).c_str(), ""), g_cfg.stops[i]);
     if (g_cfg.stops[i].code.isEmpty()) { n = i; break; }
   }
   g_cfg.n = n;
@@ -117,17 +144,87 @@ static void saveConfig(const Config& c) {
   p.putUChar("n", c.n);
   for (int i = 0; i < c.n; i++) {
     p.putString((String("c") + i).c_str(), c.stops[i].code);
-    p.putString((String("b") + i).c_str(), c.stops[i].bus);
+    p.putString((String("b") + i).c_str(), joinRoutes(c.stops[i]));
   }
   p.putUChar("ver", SCHEMA_VER);    // siempre al final
   p.end();
 }
 
+// Solo letras y números; len entre minLen y maxLen.
+static bool alnum(const char* s, size_t minLen, size_t maxLen) {
+  size_t n = strlen(s);
+  if (n < minLen || n > maxLen) return false;
+  for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i])) return false;
+  return true;
+}
+
+// Valida el JSON de configuración y lo vuelca en c. Devuelve nullptr si es válido o el motivo
+// del error. Lo usan el puerto serie (USB) y el portal de la placa.
+//   {"wifis":[{"ssid":"..","pass":".."}, ...],
+//    "stops":[{"code":"PA433","buses":["509","506"]}, ...]}
+// Formatos antiguos aceptados: "wifi":{...} en vez de "wifis", y "bus":"509" en vez de "buses".
+static const char* parseConfig(JsonDocument& doc, Config& c) {
+  c = Config();
+  JsonArray wifis = doc["wifis"].as<JsonArray>();
+  if (!wifis.isNull()) {
+    if (wifis.size() < 1)             return "falta al menos una red WiFi";
+    if ((int)wifis.size() > MAX_WIFI) return "maximo 5 redes WiFi";
+    for (JsonObject w : wifis) {
+      const char* ssid = w["ssid"] | "";
+      const char* pass = w["pass"] | "";
+      if (strlen(ssid) < 1 || strlen(ssid) > 32) return "ssid: 1 a 32 caracteres";
+      if (strlen(pass) > 63)                     return "clave: maximo 63 caracteres";
+      c.wifis[c.nw].ssid = ssid;
+      c.wifis[c.nw].pass = pass;
+      c.nw++;
+    }
+  } else {                                 // formato antiguo: una sola red en "wifi"
+    const char* ssid = doc["wifi"]["ssid"] | "";
+    const char* pass = doc["wifi"]["pass"] | "";
+    if (strlen(ssid) < 1 || strlen(ssid) > 32) return "ssid: 1 a 32 caracteres";
+    if (strlen(pass) > 63)                     return "clave: maximo 63 caracteres";
+    c.wifis[0].ssid = ssid;
+    c.wifis[0].pass = pass;
+    c.nw = 1;
+  }
+
+  JsonArray stops = doc["stops"].as<JsonArray>();
+  if (stops.isNull() || stops.size() < 1) return "falta al menos un paradero";
+  if ((int)stops.size() > MAX_STOPS)      return "maximo 5 paraderos";
+  for (JsonObject s : stops) {
+    const char* code = s["code"] | "";
+    if (!alnum(code, 2, 10)) return "codigo de paradero invalido";
+    Stop& st = c.stops[c.n];
+    st.code = code;
+    st.nb = 0;
+    JsonArray buses = s["buses"].as<JsonArray>();
+    if (!buses.isNull()) {
+      for (JsonVariant v : buses) {
+        const char* b = v | "";
+        if (!alnum(b, 1, 8)) return "recorrido invalido";
+        bool dup = false;
+        for (int k = 0; k < st.nb; k++) if (st.buses[k] == b) dup = true;
+        if (dup) continue;                 // los repetidos se ignoran
+        if (st.nb >= MAX_ROUTES) return "maximo 5 recorridos por paradero";
+        st.buses[st.nb++] = b;
+      }
+    } else {                               // formato antiguo: un solo recorrido; vacío = todos
+      const char* bus = s["bus"] | "";
+      if (bus[0]) {
+        if (!alnum(bus, 1, 8)) return "recorrido invalido";
+        st.buses[st.nb++] = bus;
+      }
+    }
+    c.n++;
+  }
+  return nullptr;
+}
+
 // ---- Protocolo serie con la página web --------------------------------------
 // Entrada : una línea JSON.
 //   {"cmd":"info"}
-//   {"wifis":[{"ssid":"..","pass":".."}, ...],"stops":[{"code":"PA433","bus":"509"}, ...]}
-//   (formato antiguo, aún aceptado: "wifi":{"ssid":"..","pass":".."} en vez de "wifis")
+//   {"wifis":[{"ssid":"..","pass":".."}, ...],"stops":[{"code":"PA433","buses":["509","506"]}, ...]}
+//   (ver parseConfig() para los formatos antiguos aún aceptados)
 // Salida  : líneas que empiezan con "CFG:" seguidas de JSON (el resto del puerto
 //           serie son logs de depuración que la web ignora).
 static String g_line;
@@ -143,14 +240,6 @@ static void replyErr(const char* msg) {
   d["ok"] = false;
   d["error"] = msg;
   reply(d);
-}
-
-// Solo letras y números; len entre minLen y maxLen.
-static bool alnum(const char* s, size_t minLen, size_t maxLen) {
-  size_t n = strlen(s);
-  if (n < minLen || n > maxLen) return false;
-  for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i])) return false;
-  return true;
 }
 
 static void handleLine(const String& line) {
@@ -170,41 +259,8 @@ static void handleLine(const String& line) {
   }
 
   Config c;
-  JsonArray wifis = doc["wifis"].as<JsonArray>();
-  if (!wifis.isNull()) {
-    if (wifis.size() < 1)               { replyErr("falta al menos una red WiFi"); return; }
-    if ((int)wifis.size() > MAX_WIFI)   { replyErr("maximo 5 redes WiFi"); return; }
-    for (JsonObject w : wifis) {
-      const char* ssid = w["ssid"] | "";
-      const char* pass = w["pass"] | "";
-      if (strlen(ssid) < 1 || strlen(ssid) > 32) { replyErr("ssid: 1 a 32 caracteres"); return; }
-      if (strlen(pass) > 63)                     { replyErr("clave: maximo 63 caracteres"); return; }
-      c.wifis[c.nw].ssid = ssid;
-      c.wifis[c.nw].pass = pass;
-      c.nw++;
-    }
-  } else {                               // formato antiguo: una sola red en "wifi"
-    const char* ssid = doc["wifi"]["ssid"] | "";
-    const char* pass = doc["wifi"]["pass"] | "";
-    if (strlen(ssid) < 1 || strlen(ssid) > 32) { replyErr("ssid: 1 a 32 caracteres"); return; }
-    if (strlen(pass) > 63)                     { replyErr("clave: maximo 63 caracteres"); return; }
-    c.wifis[0].ssid = ssid;
-    c.wifis[0].pass = pass;
-    c.nw = 1;
-  }
-
-  JsonArray stops = doc["stops"].as<JsonArray>();
-  if (stops.isNull() || stops.size() < 1)    { replyErr("falta al menos un paradero"); return; }
-  if ((int)stops.size() > MAX_STOPS)         { replyErr("maximo 5 paraderos"); return; }
-  for (JsonObject s : stops) {
-    const char* code = s["code"] | "";
-    const char* bus  = s["bus"]  | "";
-    if (!alnum(code, 2, 10))                 { replyErr("codigo de paradero invalido"); return; }
-    if (bus[0] && !alnum(bus, 1, 8))         { replyErr("recorrido invalido"); return; }
-    c.stops[c.n].code = code;
-    c.stops[c.n].bus  = bus;
-    c.n++;
-  }
+  const char* err = parseConfig(doc, c);
+  if (err) { replyErr(err); return; }
 
   saveConfig(c);
   JsonDocument d;
@@ -348,16 +404,41 @@ static String formatEta(const char* s) {
   return String(a) + " min";
 }
 
+// ---- Elegir qué servicios mostrar -------------------------------------------
+// MATCH-BEGIN
+// Devuelve (en out, hasta maxOut) los servicios de la respuesta que coinciden con los
+// recorridos del paradero: coincidencia EXACTA con el código ("506" no incluye "506v"; para
+// verla se agrega "506v" como otro recorrido). El orden es el de los recorridos configurados
+// y, dentro de cada uno, el de la respuesta. Sin recorridos configurados, todos.
+// "item" puede venir como arreglo o, con un solo servicio, como objeto.
+static int matchServices(JsonVariant items, const Stop& st, JsonObject* out, int maxOut) {
+  JsonObject cand[24];
+  int nc = 0;
+  if (items.is<JsonArray>()) {
+    for (JsonObject s : items.as<JsonArray>()) { if (nc < 24) cand[nc++] = s; }
+  } else if (items.is<JsonObject>()) {
+    cand[nc++] = items.as<JsonObject>();
+  }
+
+  int n = 0;
+  if (st.nb == 0) {
+    for (int i = 0; i < nc && n < maxOut; i++) out[n++] = cand[i];
+    return n;
+  }
+  for (int r = 0; r < st.nb; r++) {
+    for (int i = 0; i < nc && n < maxOut; i++) {
+      const char* srv = cand[i]["servicio"] | "";
+      if (st.buses[r] == srv) out[n++] = cand[i];
+    }
+  }
+  return n;
+}
+// MATCH-END
+
 // ---- Dibujar una consulta ---------------------------------------------------
-static int g_row = 0;
-
-static void drawService(JsonObject s) {
-  const String& bus = g_cfg.stops[g_cur].bus;
+static void drawService(JsonObject s, int row) {
   const char* srv = s["servicio"] | "";
-  if (!bus.isEmpty() && bus != srv) return;
-  if (g_row >= MAX_ROWS) return;
-
-  const int y = 44 + g_row * 38;
+  const int y = 44 + row * 38;
   tft.fillRect(0, y, W, 36, TFT_BLACK);
 
   tft.setTextDatum(ML_DATUM);
@@ -379,14 +460,14 @@ static void drawService(JsonObject s) {
     Serial.printf("%s -> %s: %s | %s\n", srv, s["destino"] | "",
                   s["horaprediccionbus1"] | "", s["horaprediccionbus2"] | "");
   }
-  g_row++;
 }
 
 static void drawPrediction(JsonDocument& doc) {
+  const Stop& st = g_cfg.stops[g_cur];
   tft.fillRect(0, 0, W, 40, TFT_BLACK);
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString(g_cfg.stops[g_cur].code + "  " + (doc["horaprediccion"] | ""), 4, 2, 4);
+  tft.drawString(st.code + "  " + (doc["horaprediccion"] | ""), 4, 2, 4);
   if (g_cfg.n > 1) {                                          // indicador "2/3" para el toque
     tft.setTextDatum(TR_DATUM);
     tft.setTextColor(TFT_ORANGE, TFT_BLACK);
@@ -397,17 +478,21 @@ static void drawPrediction(JsonDocument& doc) {
   tft.drawString(doc["nomett"] | "", 4, 26, 2);
 
   tft.fillRect(0, 40, W, STATUS_Y - 40, TFT_BLACK);
-  g_row = 0;
-  JsonVariant items = doc["servicios"]["item"];
-  if (items.is<JsonArray>()) {
-    for (JsonObject s : items.as<JsonArray>()) drawService(s);
-  } else if (items.is<JsonObject>()) {      // un solo servicio puede venir como objeto
-    drawService(items.as<JsonObject>());
+  JsonObject sel[24];
+  int ns = matchServices(doc["servicios"]["item"], st, sel, 24);
+  int shown = ns < MAX_ROWS ? ns : MAX_ROWS;
+  for (int i = 0; i < shown; i++) drawService(sel[i], i);
+
+  if (ns > MAX_ROWS) {                                        // "+N más" bajo la última fila
+    tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+    tft.setTextDatum(MR_DATUM);
+    tft.drawString(String("+") + (ns - MAX_ROWS) + " mas", W - 4, 207, 2);
   }
-  if (g_row == 0) {
+  if (ns == 0) {
     tft.setTextColor(TFT_ORANGE, TFT_BLACK);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString(String("Sin servicio ") + g_cfg.stops[g_cur].bus, W / 2, H / 2, 4);
+    tft.drawString("Sin servicio", W / 2, H / 2 - 10, 4);
+    tft.drawString(joinRoutes(st), W / 2, H / 2 + 16, 2);
   }
 }
 
@@ -443,6 +528,105 @@ static void startOta() {
   g_otaStarted = true;
 }
 
+// ---- Toque: solo se usa la línea PENIRQ del XPT2046 (no se lee la posición) ------
+enum TouchEv { TOUCH_NONE, TOUCH_TAP, TOUCH_LONG };
+static const uint32_t LONG_PRESS_MS = 2000;
+
+// Llamar seguido. TAP: se suelta antes de 2 s (se informa al soltar). LONG: se informa una
+// sola vez al cumplirse los 2 s con el dedo aún apoyado; al soltar no genera TAP.
+static TouchEv touchEvent() {
+  static bool down = false, longSent = false;
+  static uint32_t t0 = 0, lastEnd = 0;
+  bool now = digitalRead(TOUCH_IRQ) == LOW;
+  if (now && !down) {
+    if (millis() - lastEnd < 300) return TOUCH_NONE;           // antirrebote
+    down = true; longSent = false; t0 = millis();
+    return TOUCH_NONE;
+  }
+  if (now && down) {
+    if (!longSent && millis() - t0 >= LONG_PRESS_MS) { longSent = true; return TOUCH_LONG; }
+    return TOUCH_NONE;
+  }
+  if (!now && down) {
+    down = false;
+    lastEnd = millis();
+    if (!longSent && lastEnd - t0 >= 40) return TOUCH_TAP;
+  }
+  return TOUCH_NONE;
+}
+
+static bool g_wantPortal = false;          // se pidió el portal (pulsación larga)
+
+// ---- Portal de configuración en la placa -----------------------------------------
+// Crea una red WiFi propia con clave aleatoria y sirve el formulario (portal_html.h).
+// Termina con un reinicio: al guardar, con un toque o a los 5 min sin actividad.
+static void runPortal() {
+  char pw[9];
+  snprintf(pw, sizeof(pw), "%08lu", (unsigned long)(esp_random() % 100000000UL));
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("CuantoFalta-Config", pw);
+  IPAddress ip = WiFi.softAPIP();
+  Serial.printf("Portal: red CuantoFalta-Config, clave %s, http://%s\n", pw, ip.toString().c_str());
+
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+  tft.drawString("Configuracion", W / 2, 22, 4);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("1. Conecta el celular al WiFi:", W / 2, 62, 2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString("CuantoFalta-Config", W / 2, 88, 4);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("Clave:", W / 2, 122, 2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString(pw, W / 2, 148, 4);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("2. Abre en el navegador:", W / 2, 182, 2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString(String("http://") + ip.toString(), W / 2, 206, 4);
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.drawString("Toca la pantalla para salir", W / 2, 232, 2);
+
+  WebServer server(80);
+  uint32_t lastAct = millis();
+  bool saved = false;
+  server.on("/", HTTP_GET, [&]() {
+    lastAct = millis();
+    server.send_P(200, "text/html; charset=utf-8", PORTAL_HTML);
+  });
+  server.on("/save", HTTP_POST, [&]() {
+    lastAct = millis();
+    JsonDocument doc, resp;
+    Config c;
+    const char* err = deserializeJson(doc, server.arg("plain")) ? "JSON invalido" : parseConfig(doc, c);
+    String out;
+    if (err) {
+      resp["ok"] = false;
+      resp["error"] = err;
+      serializeJson(resp, out);
+      server.send(400, "application/json", out);
+      return;
+    }
+    saveConfig(c);
+    server.send(200, "application/json", "{\"ok\":true}");
+    saved = true;
+  });
+  server.onNotFound([&]() { server.send(404, "text/plain", "no encontrado"); });
+  server.begin();
+
+  while (true) {
+    server.handleClient();
+    pollSerial();                          // la configuración por USB también sigue funcionando
+    if (saved) { delay(600); break; }
+    if (touchEvent() == TOUCH_TAP) break;
+    if (millis() - lastAct > 300000UL) break;
+    delay(5);
+  }
+  server.stop();
+  ESP.restart();
+}
+
 // Selección de red: escanea, filtra las guardadas que estén visibles y prueba cada una en
 // orden de prioridad (máx. WIFI_TRY_MS por red). Si ninguna guardada es visible (p. ej.
 // redes ocultas) prueba todas en orden. Devuelve true si conectó.
@@ -473,6 +657,11 @@ static bool connectBest() {
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TRY_MS) {
       delay(100);
       pollSerial();                          // sigue escuchando la configuración
+      if (touchEvent() == TOUCH_LONG) {      // pulsación larga: abrir el portal
+        g_wantPortal = true;
+        WiFi.disconnect();
+        return false;
+      }
     }
     if (WiFi.status() == WL_CONNECTED) {
       Serial.printf("WiFi OK (%s) %s\n", w.ssid.c_str(), WiFi.localIP().toString().c_str());
@@ -481,17 +670,6 @@ static bool connectBest() {
     WiFi.disconnect();
   }
   return false;
-}
-
-// ---- Toque: solo se usa la línea PENIRQ del XPT2046 ----------------------------
-static bool touchTapped() {
-  static bool wasDown = false;
-  static uint32_t lastTap = 0;
-  bool down = digitalRead(TOUCH_IRQ) == LOW;
-  bool tap = down && !wasDown && millis() - lastTap > 500;
-  if (tap) lastTap = millis();
-  wasDown = down;
-  return tap;
 }
 
 // ---- Principal ---------------------------------------------------------------
@@ -530,6 +708,10 @@ void loop() {
   pollSerial();                              // la configuración puede llegar en cualquier momento
   if (!g_configured) { delay(20); return; }
 
+  TouchEv te = touchEvent();
+  if (te == TOUCH_LONG) g_wantPortal = true;
+  if (g_wantPortal) { g_wantPortal = false; runPortal(); }   // no vuelve: termina reiniciando
+
   bool force = false;
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -552,7 +734,7 @@ void loop() {
   if (!g_otaStarted) startOta();
   ArduinoOTA.handle();
 
-  if (g_cfg.n > 1 && touchTapped()) {        // toque corto: siguiente paradero
+  if (g_cfg.n > 1 && te == TOUCH_TAP) {      // toque corto: siguiente paradero
     g_cur = (g_cur + 1) % g_cfg.n;
     g_lastOk = 0;
     splash("Consultando...", g_cfg.stops[g_cur].code);
