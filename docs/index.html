@@ -17,6 +17,8 @@
   button.primary { background: var(--acc); color: #fff; border-color: var(--acc); }
   button:disabled { opacity: .5; cursor: default; }
   .stop { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; margin: 6px 0; }
+  .wifi { display: grid; grid-template-columns: 1fr 1fr auto auto auto; gap: 8px; align-items: end; margin: 6px 0; }
+  .wifi .n { grid-column: 1 / -1; font-size: .8rem; opacity: .7; margin-bottom: -4px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   #msg { margin-top: 10px; font-weight: 600; }
   #msg.ok { color: var(--acc); } #msg.err { color: var(--err); }
@@ -45,11 +47,11 @@
 
 <section>
   <h2>2. Configurar</h2>
-  <label for="ssid">Nombre de la red WiFi (SSID)</label>
-  <input id="ssid" maxlength="32" autocomplete="off" autocapitalize="off">
-  <label for="pass">Clave WiFi</label>
-  <input id="pass" type="password" maxlength="63" autocomplete="off">
-  <label><input id="showpass" type="checkbox" style="width:auto"> Mostrar clave</label>
+  <h2>Redes WiFi <small>(hasta 5, en orden de prioridad)</small></h2>
+  <div id="wifis"></div>
+  <div class="row"><button id="addwifi" type="button">+ Agregar red WiFi</button></div>
+  <label><input id="showpass" type="checkbox" style="width:auto"> Mostrar claves</label>
+  <small>La placa escanea y prueba primero la red de arriba; si no puede conectar, sigue con la siguiente.</small>
 
   <h2>Paraderos <small>(hasta 5; un toque en la pantalla cambia de uno a otro)</small></h2>
   <div id="stops"></div>
@@ -95,16 +97,73 @@ function addStop(code = '', bus = '') {
 }
 function refreshAdd() { $('add').disabled = document.querySelectorAll('.stop').length >= MAX_STOPS; }
 $('add').onclick = () => addStop();
-$('showpass').onchange = e => { $('pass').type = e.target.checked ? 'text' : 'password'; };
+// ---- Formulario de redes WiFi (el orden de la lista es la prioridad) -----------
+const MAX_WIFI = 5;
+function renumber() {
+  document.querySelectorAll('.wifi').forEach((el, i) => {
+    el.querySelector('.n').textContent = 'Red ' + (i + 1) + (i === 0 ? ' (prioridad más alta)' : '');
+    el.querySelector('.up').disabled = i === 0;
+    el.querySelector('.down').disabled = i === document.querySelectorAll('.wifi').length - 1;
+  });
+  $('addwifi').disabled = document.querySelectorAll('.wifi').length >= MAX_WIFI;
+}
+function addWifi(ssid = '', pass = '') {
+  if (document.querySelectorAll('.wifi').length >= MAX_WIFI) return;
+  const div = document.createElement('div');
+  div.className = 'wifi';
+  div.innerHTML =
+    '<div class="n"></div>' +
+    '<div><label>Nombre (SSID)</label><input class="ssid" maxlength="32" autocomplete="off" autocapitalize="off"></div>' +
+    '<div><label>Clave</label><input class="pass" type="' + ($('showpass').checked ? 'text' : 'password') + '" maxlength="63" autocomplete="off"></div>' +
+    '<button type="button" class="up" aria-label="Subir prioridad">↑</button>' +
+    '<button type="button" class="down" aria-label="Bajar prioridad">↓</button>' +
+    '<button type="button" class="del" aria-label="Quitar red">✕</button>';
+  div.querySelector('.ssid').value = ssid;
+  div.querySelector('.pass').value = pass;
+  div.querySelector('.up').onclick = () => { if (div.previousElementSibling) div.parentNode.insertBefore(div, div.previousElementSibling); renumber(); };
+  div.querySelector('.down').onclick = () => { if (div.nextElementSibling) div.parentNode.insertBefore(div.nextElementSibling, div); renumber(); };
+  div.querySelector('.del').onclick = () => { if (document.querySelectorAll('.wifi').length > 1) { div.remove(); renumber(); } };
+  $('wifis').appendChild(div);
+  renumber();
+}
+$('addwifi').onclick = () => addWifi();
+$('showpass').onchange = e => document.querySelectorAll('.wifi .pass').forEach(i => { i.type = e.target.checked ? 'text' : 'password'; });
+addWifi();
+
+// ---- Formulario de paraderos ------------------------------------------------
+function addStop(code = '', bus = '') {
+  if (document.querySelectorAll('.stop').length >= MAX_STOPS) return;
+  const div = document.createElement('div');
+  div.className = 'stop';
+  div.innerHTML =
+    '<div><label>Paradero</label><input class="code" maxlength="10" placeholder="PA433" autocapitalize="characters"></div>' +
+    '<div><label>Recorrido (opcional)</label><input class="bus" maxlength="8" placeholder="509"></div>' +
+    '<button type="button" class="del" aria-label="Quitar paradero">✕</button>';
+  div.querySelector('.code').value = code;
+  div.querySelector('.bus').value = bus;
+  div.querySelector('.del').onclick = () => {
+    if (document.querySelectorAll('.stop').length > 1) { div.remove(); refreshAdd(); }
+  };
+  $('stops').appendChild(div);
+  refreshAdd();
+}
+function refreshAdd() { $('add').disabled = document.querySelectorAll('.stop').length >= MAX_STOPS; }
+$('add').onclick = () => addStop();
 addStop();
 
 // ---- Construir y validar la configuración (mismas reglas que el firmware) ----
 const ALNUM = (s, min, max) => new RegExp('^[A-Za-z0-9]{' + min + ',' + max + '}$').test(s);
 
 function buildConfig() {
-  const ssid = $('ssid').value, pass = $('pass').value;
-  if (ssid.length < 1 || ssid.length > 32) throw new Error('El SSID debe tener entre 1 y 32 caracteres.');
-  if (pass.length > 63) throw new Error('La clave puede tener como máximo 63 caracteres.');
+  const wifis = [];
+  for (const el of document.querySelectorAll('.wifi')) {
+    const ssid = el.querySelector('.ssid').value, pass = el.querySelector('.pass').value;
+    const n = wifis.length + 1;
+    if (ssid.length < 1 || ssid.length > 32) throw new Error('Red ' + n + ': el SSID debe tener entre 1 y 32 caracteres.');
+    if (pass.length > 63) throw new Error('Red ' + n + ': la clave puede tener como máximo 63 caracteres.');
+    wifis.push({ ssid, pass });
+  }
+  if (!wifis.length) throw new Error('Agrega al menos una red WiFi.');
   const stops = [];
   for (const el of document.querySelectorAll('.stop')) {
     const code = el.querySelector('.code').value.trim().toUpperCase();
@@ -114,7 +173,7 @@ function buildConfig() {
     stops.push({ code, bus });
   }
   if (!stops.length) throw new Error('Agrega al menos un paradero.');
-  return { wifi: { ssid, pass }, stops };
+  return { wifis, stops };
 }
 
 // ---- Web Serial: líneas "CFG:{json}" ----------------------------------------
@@ -127,7 +186,7 @@ function onLine(line) {
   if (i < 0) { if (line.trim()) log(line); return; }
   let msg;
   try { msg = JSON.parse(line.slice(i + 4)); } catch { log(line); return; }
-  log('<- ' + JSON.stringify(msg).replace(/"pass":"[^"]*"/, '"pass":"***"'));
+  log('<- ' + JSON.stringify(msg).replace(/"pass":"[^"]*"/g, '"pass":"***"'));
   if (msg.event === 'ready' && readyResolve) { readyResolve(); readyResolve = null; }
   if ('ok' in msg) { const w = waiters; waiters = []; w.forEach(f => f(msg)); }
 }
@@ -175,7 +234,7 @@ function request(obj, timeoutMs = 6000) {
     const t = setTimeout(() => reject(new Error('La placa no respondió. ¿Está flasheada con este firmware?')), timeoutMs);
     waiters.push(m => { clearTimeout(t); resolve(m); });
     const text = JSON.stringify(obj);
-    log('-> ' + text.replace(/"pass":"[^"]*"/, '"pass":"***"'));
+    log('-> ' + text.replace(/"pass":"[^"]*"/g, '"pass":"***"'));
     try { await writer.write(new TextEncoder().encode(text + '\n')); }
     catch (e) { clearTimeout(t); reject(e); }
   });

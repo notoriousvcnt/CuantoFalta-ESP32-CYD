@@ -14,8 +14,9 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ## Decisiones de diseño
 
-- **Configuración (WiFi y hasta 5 paraderos, cada uno con su recorrido opcional):** en NVS. Se envía por USB desde una página web (Web Serial) como una línea JSON; al guardar, la placa se reinicia.
-- **Versión del esquema de NVS (`schema_ver`):** al arrancar, el firmware migra la configuración si es de una versión anterior (las claves nuevas se escriben primero y `schema_ver` se sube al final, para tolerar cortes de energía).
+- **Configuración (hasta 5 redes WiFi en orden de prioridad y hasta 5 paraderos, cada uno con su recorrido opcional):** en NVS. Se envía por USB desde una página web (Web Serial) como una línea JSON; al guardar, la placa se reinicia.
+- **Selección de red WiFi:** la placa escanea, descarta las guardadas que no estén visibles y prueba el resto en orden de prioridad (máx. 10 s por red). Si ninguna guardada es visible (p. ej. redes ocultas), prueba todas en orden. Si no conecta a ninguna, espera 5 s y repite. Si se cae la red en uso, repite la selección completa; no vuelve a la preferida mientras la actual siga funcionando.
+- **Versión del esquema de NVS (`schema_ver`, hoy 2):** al arrancar, el firmware migra la configuración si es de una versión anterior (las claves nuevas se escriben primero y `schema_ver` se sube al final, para tolerar cortes de energía). v1→v2: la red única `ssid`/`pass` pasa a la lista de redes (`nw`, `ws0..ws4`, `wp0..wp4`).
 - **Flasheo desde la web:** [ESP Web Tools](https://esphome.github.io/esp-web-tools/). El manifiesto escribe solo bootloader, particiones, `boot_app0` y firmware, sin tocar la zona NVS: reflashear por USB conserva la configuración.
 - **Actualizaciones:** por USB (página web o `pio run -t upload`) o por OTA (`pio run -e cyd_ota -t upload`). Ambas conservan el NVS, salvo que se borre toda la flash.
 - **OTA sin contraseña:** aceptable para uso personal en red doméstica; cualquiera en la misma WiFi podría reflashear la placa.
@@ -109,18 +110,20 @@ Entrada: una línea JSON terminada en `\n`, a 115200 baudios.
 
 ```json
 {"cmd":"info"}
-{"wifi":{"ssid":"MiRed","pass":"clave"},"stops":[{"code":"PA433","bus":"509"},{"code":"PC615","bus":""}]}
+{"wifis":[{"ssid":"Casa","pass":"clave"},{"ssid":"Celular","pass":""}],"stops":[{"code":"PA433","bus":"509"},{"code":"PC615","bus":""}]}
 ```
+
+El formato antiguo, con una sola red en `"wifi":{"ssid":"..","pass":".."}`, también se acepta.
 
 Salida: líneas que empiezan con `CFG:` seguidas de JSON (el resto del puerto serie son logs de depuración).
 
 ```
-CFG:{"event":"ready","fw":"0.2","schema":1}      al arrancar
+CFG:{"event":"ready","fw":"0.3","schema":2}      al arrancar
 CFG:{"ok":true,"restart":true}                    configuración guardada; la placa se reinicia
 CFG:{"ok":false,"error":"..."}                    configuración rechazada
 ```
 
-Reglas: SSID de 1 a 32 caracteres; clave de hasta 63; de 1 a 5 paraderos; código de paradero y recorrido solo con letras y números (recorrido vacío = todos).
+Reglas: de 1 a 5 redes (SSID de 1 a 32 caracteres; clave de hasta 63); de 1 a 5 paraderos; código de paradero y recorrido solo con letras y números (recorrido vacío = todos).
 
 ## Página de flasheo y configuración
 
@@ -147,10 +150,13 @@ Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈15 %, flash �
 
 - WiFi, consulta a Red y pantalla.
 - Configuración en NVS con `schema_ver`, y protocolo serie con validación.
+- Hasta 5 redes WiFi con prioridad y selección por escaneo (v0.3).
 - Hasta 5 paraderos; cambio con un toque (usa solo la línea PENIRQ del táctil).
 - OTA sin contraseña.
 - Página de flasheo y configuración, y workflow de publicación.
 
-**Probado en la placa:** pantalla, WiFi, consulta real a Red, toque, configuración desde la web, flasheo con ESP Web Tools, OTA y publicación en GitHub Pages. La página también se probó en un Chromium sin placa, con un puerto serie simulado.
+**Probado en la placa (v0.2):** pantalla, WiFi, consulta real a Red, toque, configuración desde la web, flasheo con ESP Web Tools, OTA y publicación en GitHub Pages.
+
+**v0.3 (varias redes WiFi):** probado en el computador (no en la placa): la migración v1→v2 del NVS (incluida una migración interrumpida y repetida) y el guardado/carga de 5 redes con un `Preferences` simulado, y la página web con un puerto serie simulado. **Falta probar en la placa:** la selección de red (escaneo, orden de prioridad, cambio de red al caerse una) y la actualización de una placa ya configurada con v0.2.
 
 Pendiente: portal de configuración táctil (mantener pulsado), validación del certificado TLS (hoy `setInsecure`).

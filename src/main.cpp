@@ -24,9 +24,12 @@
 #define POLL_SECONDS 30
 #endif
 
-static const char*    FW_VERSION  = "0.2";
-static const uint8_t  SCHEMA_VER  = 1;          // versión del esquema de NVS
+static const char*    FW_VERSION  = "0.3";
+static const uint8_t  SCHEMA_VER  = 2;          // versión del esquema de NVS
 static const int      MAX_STOPS   = 5;
+static const int      MAX_WIFI    = 5;
+static const uint32_t WIFI_TRY_MS = 10000;      // máx. por red
+static const uint32_t WIFI_RETRY_MS = 5000;     // espera entre rondas sin conexión
 static const char*    HOST        = "www.red.cl";
 static const uint32_t POLL_MS     = (uint32_t)POLL_SECONDS * 1000UL;
 static const uint32_t TOKEN_TTL   = 45UL * 60 * 1000;
@@ -37,7 +40,9 @@ TFT_eSPI tft;
 
 // ---- Configuración (NVS) ----------------------------------------------------
 struct Stop   { String code; String bus; };
-struct Config { String ssid; String pass; Stop stops[MAX_STOPS]; int n = 0; };
+struct Wifi   { String ssid; String pass; };
+// Las redes WiFi van en orden de prioridad (la primera es la preferida).
+struct Config { Wifi wifis[MAX_WIFI]; int nw = 0; Stop stops[MAX_STOPS]; int n = 0; };
 
 Config g_cfg;
 bool   g_configured = false;
@@ -45,12 +50,27 @@ int    g_cur = 0;                 // paradero que se muestra
 
 enum LoadResult { LOAD_OK, LOAD_EMPTY, LOAD_NEWER };
 
-// Migraciones del esquema. v1 es la versión inicial: todavía no hay nada que migrar.
-// Para v2 en adelante: escribir primero las claves nuevas y subir "ver" AL FINAL,
-// así un corte de energía a mitad de camino vuelve a ejecutar la migración sin dañar nada.
+// Esquema de NVS (namespace "cf"):
+//   v1: ver, ssid, pass, n, c0..c4, b0..b4
+//   v2: ver, nw, ws0..ws4, wp0..wp4, n, c0..c4, b0..b4   (ssid/pass pasan a la lista de redes)
+//
+// Migraciones: se escriben primero las claves nuevas y "ver" se sube AL FINAL, así un corte
+// de energía a mitad de camino vuelve a ejecutar la migración sin dañar nada. Las claves
+// viejas se borran después de subir "ver" (si se corta antes, quedan sin usar).
 static void migrate(Preferences& p, uint8_t from) {
-  // if (from < 2) { ...escribir claves nuevas... }
+  bool dropV1 = false;
+  if (from < 2) {                              // v1 -> v2: una red única -> lista de redes
+    String ssid = p.getString("ssid", "");
+    String pass = p.getString("pass", "");
+    p.putUChar("nw", ssid.isEmpty() ? 0 : 1);
+    if (!ssid.isEmpty()) {
+      p.putString("ws0", ssid);
+      p.putString("wp0", pass);
+    }
+    dropV1 = true;
+  }
   if (from < SCHEMA_VER) p.putUChar("ver", SCHEMA_VER);
+  if (dropV1) { p.remove("ssid"); p.remove("pass"); }
 }
 
 static LoadResult loadConfig() {
@@ -62,8 +82,17 @@ static LoadResult loadConfig() {
   migrate(p, ver);
 
   g_cfg = Config();
-  g_cfg.ssid = p.getString("ssid", "");
-  g_cfg.pass = p.getString("pass", "");
+  int nw = p.getUChar("nw", 0);
+  if (nw > MAX_WIFI) nw = MAX_WIFI;
+  int kept = 0;
+  for (int i = 0; i < nw; i++) {
+    String s = p.getString((String("ws") + i).c_str(), "");
+    if (s.isEmpty()) continue;
+    g_cfg.wifis[kept].ssid = s;
+    g_cfg.wifis[kept].pass = p.getString((String("wp") + i).c_str(), "");
+    kept++;
+  }
+  g_cfg.nw = kept;
   int n = p.getUChar("n", 0);
   if (n > MAX_STOPS) n = MAX_STOPS;
   for (int i = 0; i < n; i++) {
@@ -73,15 +102,18 @@ static LoadResult loadConfig() {
   }
   g_cfg.n = n;
   p.end();
-  return (g_cfg.ssid.isEmpty() || g_cfg.n == 0) ? LOAD_EMPTY : LOAD_OK;
+  return (g_cfg.nw == 0 || g_cfg.n == 0) ? LOAD_EMPTY : LOAD_OK;
 }
 
 static void saveConfig(const Config& c) {
   Preferences p;
   p.begin("cf", false);
   p.clear();
-  p.putString("ssid", c.ssid);
-  p.putString("pass", c.pass);
+  p.putUChar("nw", c.nw);
+  for (int i = 0; i < c.nw; i++) {
+    p.putString((String("ws") + i).c_str(), c.wifis[i].ssid);
+    p.putString((String("wp") + i).c_str(), c.wifis[i].pass);
+  }
   p.putUChar("n", c.n);
   for (int i = 0; i < c.n; i++) {
     p.putString((String("c") + i).c_str(), c.stops[i].code);
@@ -94,7 +126,8 @@ static void saveConfig(const Config& c) {
 // ---- Protocolo serie con la página web --------------------------------------
 // Entrada : una línea JSON.
 //   {"cmd":"info"}
-//   {"wifi":{"ssid":"..","pass":".."},"stops":[{"code":"PA433","bus":"509"}, ...]}
+//   {"wifis":[{"ssid":"..","pass":".."}, ...],"stops":[{"code":"PA433","bus":"509"}, ...]}
+//   (formato antiguo, aún aceptado: "wifi":{"ssid":"..","pass":".."} en vez de "wifis")
 // Salida  : líneas que empiezan con "CFG:" seguidas de JSON (el resto del puerto
 //           serie son logs de depuración que la web ignora).
 static String g_line;
@@ -130,18 +163,35 @@ static void handleLine(const String& line) {
     d["fw"] = FW_VERSION;
     d["schema"] = SCHEMA_VER;
     d["configured"] = g_configured;
+    d["networks"] = g_configured ? g_cfg.nw : 0;
     d["stops"] = g_configured ? g_cfg.n : 0;
     reply(d);
     return;
   }
 
   Config c;
-  const char* ssid = doc["wifi"]["ssid"] | "";
-  const char* pass = doc["wifi"]["pass"] | "";
-  if (strlen(ssid) < 1 || strlen(ssid) > 32) { replyErr("ssid: 1 a 32 caracteres"); return; }
-  if (strlen(pass) > 63)                     { replyErr("clave: maximo 63 caracteres"); return; }
-  c.ssid = ssid;
-  c.pass = pass;
+  JsonArray wifis = doc["wifis"].as<JsonArray>();
+  if (!wifis.isNull()) {
+    if (wifis.size() < 1)               { replyErr("falta al menos una red WiFi"); return; }
+    if ((int)wifis.size() > MAX_WIFI)   { replyErr("maximo 5 redes WiFi"); return; }
+    for (JsonObject w : wifis) {
+      const char* ssid = w["ssid"] | "";
+      const char* pass = w["pass"] | "";
+      if (strlen(ssid) < 1 || strlen(ssid) > 32) { replyErr("ssid: 1 a 32 caracteres"); return; }
+      if (strlen(pass) > 63)                     { replyErr("clave: maximo 63 caracteres"); return; }
+      c.wifis[c.nw].ssid = ssid;
+      c.wifis[c.nw].pass = pass;
+      c.nw++;
+    }
+  } else {                               // formato antiguo: una sola red en "wifi"
+    const char* ssid = doc["wifi"]["ssid"] | "";
+    const char* pass = doc["wifi"]["pass"] | "";
+    if (strlen(ssid) < 1 || strlen(ssid) > 32) { replyErr("ssid: 1 a 32 caracteres"); return; }
+    if (strlen(pass) > 63)                     { replyErr("clave: maximo 63 caracteres"); return; }
+    c.wifis[0].ssid = ssid;
+    c.wifis[0].pass = pass;
+    c.nw = 1;
+  }
 
   JsonArray stops = doc["stops"].as<JsonArray>();
   if (stops.isNull() || stops.size() < 1)    { replyErr("falta al menos un paradero"); return; }
@@ -393,15 +443,44 @@ static void startOta() {
   g_otaStarted = true;
 }
 
-static void connectWifi() {
-  splash("Conectando WiFi", g_cfg.ssid);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(g_cfg.ssid.c_str(), g_cfg.pass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
-    delay(300);
-    pollSerial();                // sigue escuchando la configuración
+// Selección de red: escanea, filtra las guardadas que estén visibles y prueba cada una en
+// orden de prioridad (máx. WIFI_TRY_MS por red). Si ninguna guardada es visible (p. ej.
+// redes ocultas) prueba todas en orden. Devuelve true si conectó.
+static bool connectBest() {
+  const bool bigSplash = (g_lastOk == 0);    // si ya hay un ETA en pantalla, solo se usa la línea de estado
+  if (bigSplash) splash("Buscando WiFi"); else statusLine("Buscando WiFi...", TFT_YELLOW);
+
+  WiFi.disconnect();
+  int found = WiFi.scanNetworks();           // bloqueante: unos segundos
+  int list[MAX_WIFI];
+  int cnt = 0;
+  for (int i = 0; i < g_cfg.nw; i++) {
+    for (int j = 0; j < found; j++) {
+      if (WiFi.SSID(j) == g_cfg.wifis[i].ssid) { list[cnt++] = i; break; }
+    }
   }
+  WiFi.scanDelete();
+  if (cnt == 0) {                            // ninguna visible: probar todas en orden
+    for (int i = 0; i < g_cfg.nw; i++) list[cnt++] = i;
+  }
+
+  for (int k = 0; k < cnt; k++) {
+    const Wifi& w = g_cfg.wifis[list[k]];
+    if (bigSplash) splash("Conectando WiFi", w.ssid, String(k + 1) + " de " + cnt);
+    else statusLine(String("Conectando a ") + w.ssid + "...", TFT_YELLOW);
+    WiFi.begin(w.ssid.c_str(), w.pass.c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TRY_MS) {
+      delay(100);
+      pollSerial();                          // sigue escuchando la configuración
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("WiFi OK (%s) %s\n", w.ssid.c_str(), WiFi.localIP().toString().c_str());
+      return true;
+    }
+    WiFi.disconnect();
+  }
+  return false;
 }
 
 // ---- Toque: solo se usa la línea PENIRQ del XPT2046 ----------------------------
@@ -430,14 +509,13 @@ void setup() {
   Serial.println();
   Serial.printf("CFG:{\"event\":\"ready\",\"fw\":\"%s\",\"schema\":%d}\n", FW_VERSION, SCHEMA_VER);
 
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);                    // no escribir credenciales en la flash del WiFi
+  WiFi.setAutoReconnect(false);              // la reconexión la maneja connectBest()
+
   LoadResult r = loadConfig();
   if (r == LOAD_OK) {
-    g_configured = true;
-    connectWifi();
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("WiFi OK %s\n", WiFi.localIP().toString().c_str());
-      startOta();
-    }
+    g_configured = true;                     // la conexión se hace en loop()
   } else if (r == LOAD_NEWER) {
     splash("Config. de otro firmware", "Reconfigura desde la web", "(USB + Chrome o Edge)");
   } else {
@@ -446,25 +524,34 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t lastTry = 0, lastStatus = 0, lastReconnect = 0;
-  static bool first = true;
+  static uint32_t lastTry = 0, lastStatus = 0, nextWifiTry = 0;
+  static bool wasConnected = false;
 
   pollSerial();                              // la configuración puede llegar en cualquier momento
   if (!g_configured) { delay(20); return; }
 
+  bool force = false;
+
   if (WiFi.status() != WL_CONNECTED) {
-    if (millis() - lastReconnect > 5000) {
-      lastReconnect = millis();
-      statusLine("Sin WiFi, reintentando...", TFT_RED);
-      WiFi.reconnect();
+    wasConnected = false;
+    if (millis() < nextWifiTry) {            // entre rondas: se conserva el último ETA en pantalla
+      if (g_lastOk && millis() - lastStatus >= 1000) {
+        lastStatus = millis();
+        statusLine(String("SIN WIFI, dato de hace ") + (millis() - g_lastOk) / 1000 + " s", TFT_RED);
+      }
+      delay(20);
+      return;
     }
-    delay(20);
-    return;
+    if (!connectBest()) {
+      nextWifiTry = millis() + WIFI_RETRY_MS;
+      statusLine("Sin WiFi, reintentando...", TFT_RED);
+      return;
+    }
   }
+  if (!wasConnected) { wasConnected = true; force = true; }   // recién conectado: consultar de inmediato
   if (!g_otaStarted) startOta();
   ArduinoOTA.handle();
 
-  bool force = false;
   if (g_cfg.n > 1 && touchTapped()) {        // toque corto: siguiente paradero
     g_cur = (g_cur + 1) % g_cfg.n;
     g_lastOk = 0;
@@ -472,8 +559,7 @@ void loop() {
     force = true;
   }
 
-  if (first || force || millis() - lastTry >= POLL_MS) {
-    first = false;
+  if (force || millis() - lastTry >= POLL_MS) {
     lastTry = millis();
     statusLine("Actualizando...", TFT_YELLOW);
     if (!update() && g_lastOk == 0) splash("Error de consulta", "reintentando");
