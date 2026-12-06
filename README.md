@@ -14,11 +14,12 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ## Decisiones de diseño
 
-- **Configuración (WiFi, paraderos, recorridos):** en NVS, a través de un portal en la pantalla táctil. Se abre al primer arranque, o manteniendo pulsada la pantalla.
+- **Configuración (WiFi y hasta 5 paraderos, cada uno con su recorrido opcional):** en NVS. Se envía por USB desde una página web (Web Serial) como una línea JSON; al guardar, la placa se reinicia.
 - **Versión del esquema de NVS (`schema_ver`):** al arrancar, el firmware migra la configuración si es de una versión anterior (las claves nuevas se escriben primero y `schema_ver` se sube al final, para tolerar cortes de energía).
-- **Actualizaciones:** por USB o por OTA. Ambas conservan el NVS, salvo que se borre toda la flash.
+- **Flasheo desde la web:** [ESP Web Tools](https://esphome.github.io/esp-web-tools/). El manifiesto escribe solo bootloader, particiones, `boot_app0` y firmware, sin tocar la zona NVS: reflashear por USB conserva la configuración.
+- **Actualizaciones:** por USB (página web o `pio run -t upload`) o por OTA (`pio run -e cyd_ota -t upload`). Ambas conservan el NVS, salvo que se borre toda la flash.
 - **OTA sin contraseña:** aceptable para uso personal en red doméstica; cualquiera en la misma WiFi podría reflashear la placa.
-- **Interacción:** un toque cambia al siguiente paradero; mantener pulsado abre la configuración.
+- **Interacción:** un toque cambia al siguiente paradero. Mantener pulsado (portal de configuración táctil) queda pendiente.
 - **Fallos:** si falla la consulta o el WiFi, se muestra el último ETA con su antigüedad (guardado en RAM).
 
 ## Diagrama de flujo
@@ -30,6 +31,16 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 
 ```mermaid
 flowchart TD
+    subgraph WEB ["Página web (GitHub Pages, Chrome o Edge)"]
+        W1[Usuario abre la página<br/>y conecta la placa por USB]
+        W1 --> W2["Botón Flashear<br/>ESP Web Tools escribe el firmware"]
+        W2 --> W3["Formulario: WiFi,<br/>paraderos y recorridos"]
+        W3 --> W4["Enviar por serie una línea JSON<br/>wifi + lista de paraderos"]
+        W4 --> W5{"¿Placa responde ok?"}
+        W5 -- No --> W6[Mostrar el error<br/>y permitir corregir] --> W3
+        W5 -- Sí --> W7[Mostrar: configuración guardada]
+    end
+
     A([Encendido]) --> B[Leer configuración<br/>desde NVS]
     B --> S{"¿schema_ver<br/>coincide con<br/>la versión del firmware?"}
     S -- "No, menor" --> S1[Migrar en orden<br/>v1→v2, v2→v3...<br/>escribir claves nuevas<br/>y subir schema_ver al final]
@@ -37,14 +48,13 @@ flowchart TD
     S -- Sí --> C0{"¿Hay WiFi y al menos<br/>un paradero guardados?"}
     S -- "No, mayor" --> S2[Aviso: configuración de un<br/>firmware más nuevo<br/>→ reconfigurar] --> P
 
-    C0 -- No --> P
+    C0 -- No --> P["Pantalla: 'Configura desde la web'<br/>escucha el puerto serie<br/>esperando el JSON"]
+    P --> P1{"¿JSON válido?<br/>wifi y al menos un paradero"}
+    P1 -- No --> P2[Responder error<br/>con el motivo] --> P
+    P1 -- Sí --> P3[("Guardar en NVS<br/>con schema_ver actual")]
+    P3 --> P4[Responder ok] --> D
+
     C0 -- Sí --> D[Conectar a WiFi]
-
-    P["Modo configuración<br/>red WiFi propia de la placa<br/>+ portal en pantalla táctil"]
-    P --> P1[Ingresar WiFi,<br/>paraderos y recorridos]
-    P1 --> P2[("Guardar en NVS<br/>con schema_ver actual")]
-    P2 --> D
-
     D --> D1{¿Conectó?}
     D1 -- No --> E["Pantalla: 'sin WiFi'<br/>+ último ETA con antigüedad"]
     E --> D
@@ -67,17 +77,67 @@ flowchart TD
     end
 
     X["Mostrar último ETA con aviso<br/>y antigüedad: 'hace N min'"] --> W
-    N --> W["Esperar 30 s<br/>escuchando la pantalla táctil"]
-    W --> T{¿Toque?}
+    N --> W["Esperar 30 s<br/>escuchando pantalla táctil<br/>y puerto serie"]
+    W --> T{¿Evento?}
     T -- "Toque corto" --> U[Siguiente paradero] --> G
-    T -- "Mantener pulsado" --> P
-    T -- "Sin toque" --> G
+    T -- "JSON por serie desde la web" --> P1
+    T -- "Mantener pulsado<br/>(portal táctil: pendiente)" --> V[Sin efecto por ahora]  --> G
+    T -- "Sin evento" --> G
 
     OTA(["Llega actualización OTA<br/>en cualquier momento"]) -.-> R[Reinicio con firmware nuevo<br/>NVS se conserva] -.-> A
 ```
 
 </details>
 
+## Protocolo serie (página web ↔ placa)
+
+Entrada: una línea JSON terminada en `\n`, a 115200 baudios.
+
+```json
+{"cmd":"info"}
+{"wifi":{"ssid":"MiRed","pass":"clave"},"stops":[{"code":"PA433","bus":"509"},{"code":"PC615","bus":""}]}
+```
+
+Salida: líneas que empiezan con `CFG:` seguidas de JSON (el resto del puerto serie son logs de depuración).
+
+```
+CFG:{"event":"ready","fw":"0.2","schema":1}      al arrancar
+CFG:{"ok":true,"restart":true}                    configuración guardada; la placa se reinicia
+CFG:{"ok":false,"error":"..."}                    configuración rechazada
+```
+
+Reglas: SSID de 1 a 32 caracteres; clave de hasta 63; de 1 a 5 paraderos; código de paradero y recorrido solo con letras y números (recorrido vacío = todos).
+
+## Página de flasheo y configuración
+
+`docs/index.html` (más `docs/manifest.json`) se publica en GitHub Pages con el workflow `.github/workflows/pages.yml`, que compila el firmware y arma el sitio. Para habilitarlo:
+
+1. En el repo: *Settings → Pages → Source = GitHub Actions*.
+2. El workflow corre al hacer push a `main` (o manualmente con *Run workflow*).
+3. Abre la página (`https://<usuario>.github.io/CuantoFalta-ESP32-CYD/`) en **Chrome o Edge** (escritorio o Android), conecta la placa por USB, pulsa *Flashear firmware* y luego completa el formulario.
+
+## Desarrollo local
+
+```
+pio run                    # compilar
+pio run -t upload          # flashear por USB
+pio device monitor         # ver logs
+pio run -e cyd_ota -t upload   # actualizar por WiFi
+```
+
+Si la pantalla sale en blanco o con colores raros, ajusta el driver o agrega `-D TFT_INVERSION_ON` (ver comentarios en `platformio.ini`).
+
 ## Estado
 
-Diseño aprobado. El sketch en `firmware/red_eta/` es un prototipo de la consulta a Red (solo salida por Serial); aún no implementa pantalla, portal de configuración, NVS ni OTA.
+Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈15 %, flash ≈75 % de la partición de app):
+
+- WiFi, consulta a Red y pantalla.
+- Configuración en NVS con `schema_ver`, y protocolo serie con validación.
+- Hasta 5 paraderos; cambio con un toque (usa solo la línea PENIRQ del táctil).
+- OTA sin contraseña.
+- Página de flasheo y configuración, y workflow de publicación.
+
+**Probado:** compilación del firmware y la página (con un puerto serie simulado en un Chromium sin placa).
+**No probado todavía en la placa:** pantalla, WiFi, consulta real, toque, OTA, flasheo con ESP Web Tools ni la publicación en Pages.
+
+Pendiente: portal de configuración táctil (mantener pulsado), validación del certificado TLS (hoy `setInsecure`).

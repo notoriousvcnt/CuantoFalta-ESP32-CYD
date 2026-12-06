@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CuantoFalta ESP32-CYD: flashear y configurar</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  :root { color-scheme: light dark; --acc: #0a7d3e; --err: #c0262d; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin-top: 1.6rem; }
+  section { border: 1px solid #8884; border-radius: 10px; padding: 12px 16px; margin: 14px 0; }
+  label { display: block; margin: 8px 0 2px; font-size: .9rem; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; font-size: 1rem; }
+  button { padding: 9px 14px; font-size: 1rem; border-radius: 8px; border: 1px solid #8886; cursor: pointer; }
+  button.primary { background: var(--acc); color: #fff; border-color: var(--acc); }
+  button:disabled { opacity: .5; cursor: default; }
+  .stop { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; margin: 6px 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  #msg { margin-top: 10px; font-weight: 600; }
+  #msg.ok { color: var(--acc); } #msg.err { color: var(--err); }
+  #log { width: 100%; height: 130px; box-sizing: border-box; font: 12px monospace; }
+  .warn { background: #fc03; padding: 8px 12px; border-radius: 8px; }
+  small { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>CuantoFalta ESP32-CYD</h1>
+<p>Muestra en la pantalla de la placa cuánto falta para que llegue tu bus de la Red Movilidad.</p>
+
+<div id="nosupport" class="warn" hidden>
+  Este navegador no soporta USB por web (Web Serial). Usa <b>Chrome</b> o <b>Edge</b> en computador o Android.
+</div>
+
+<section>
+  <h2>1. Flashear el firmware</h2>
+  <p>Conecta la placa por USB y pulsa el botón. Si ya la configuraste, reflashear <b>conserva</b> la configuración.</p>
+  <esp-web-install-button manifest="firmware/manifest.json">
+    <button slot="activate" class="primary">Flashear firmware</button>
+    <span slot="unsupported">Navegador no compatible: usa Chrome o Edge.</span>
+    <span slot="not-allowed">Esta página debe abrirse por HTTPS.</span>
+  </esp-web-install-button>
+</section>
+
+<section>
+  <h2>2. Configurar</h2>
+  <label for="ssid">Nombre de la red WiFi (SSID)</label>
+  <input id="ssid" maxlength="32" autocomplete="off" autocapitalize="off">
+  <label for="pass">Clave WiFi</label>
+  <input id="pass" type="password" maxlength="63" autocomplete="off">
+  <label><input id="showpass" type="checkbox" style="width:auto"> Mostrar clave</label>
+
+  <h2>Paraderos <small>(hasta 5; un toque en la pantalla cambia de uno a otro)</small></h2>
+  <div id="stops"></div>
+  <div class="row"><button id="add" type="button">+ Agregar paradero</button></div>
+  <small>Código del paradero: el que aparece en el letrero, por ejemplo PA433. Recorrido: por ejemplo 509; vacío = todos.</small>
+
+  <div class="row">
+    <button id="send" class="primary" type="button">Conectar y enviar configuración</button>
+  </div>
+  <div id="msg" role="status"></div>
+  <p><small>La clave viaja por USB directo de tu navegador a la placa; no pasa por ningún servidor.
+  Al guardar, la placa se reinicia.</small></p>
+  <details><summary>Registro serie</summary><textarea id="log" readonly></textarea></details>
+</section>
+
+<script>
+'use strict';
+const MAX_STOPS = 5;
+const $ = id => document.getElementById(id);
+const logEl = $('log'), msgEl = $('msg');
+
+function log(s) { logEl.value += s + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+function say(text, cls) { msgEl.textContent = text; msgEl.className = cls || ''; }
+
+if (!('serial' in navigator)) $('nosupport').hidden = false;
+
+// ---- Formulario de paraderos ------------------------------------------------
+function addStop(code = '', bus = '') {
+  if (document.querySelectorAll('.stop').length >= MAX_STOPS) return;
+  const div = document.createElement('div');
+  div.className = 'stop';
+  div.innerHTML =
+    '<div><label>Paradero</label><input class="code" maxlength="10" placeholder="PA433" autocapitalize="characters"></div>' +
+    '<div><label>Recorrido (opcional)</label><input class="bus" maxlength="8" placeholder="509"></div>' +
+    '<button type="button" class="del" aria-label="Quitar paradero">✕</button>';
+  div.querySelector('.code').value = code;
+  div.querySelector('.bus').value = bus;
+  div.querySelector('.del').onclick = () => {
+    if (document.querySelectorAll('.stop').length > 1) { div.remove(); refreshAdd(); }
+  };
+  $('stops').appendChild(div);
+  refreshAdd();
+}
+function refreshAdd() { $('add').disabled = document.querySelectorAll('.stop').length >= MAX_STOPS; }
+$('add').onclick = () => addStop();
+$('showpass').onchange = e => { $('pass').type = e.target.checked ? 'text' : 'password'; };
+addStop();
+
+// ---- Construir y validar la configuración (mismas reglas que el firmware) ----
+const ALNUM = (s, min, max) => new RegExp('^[A-Za-z0-9]{' + min + ',' + max + '}$').test(s);
+
+function buildConfig() {
+  const ssid = $('ssid').value, pass = $('pass').value;
+  if (ssid.length < 1 || ssid.length > 32) throw new Error('El SSID debe tener entre 1 y 32 caracteres.');
+  if (pass.length > 63) throw new Error('La clave puede tener como máximo 63 caracteres.');
+  const stops = [];
+  for (const el of document.querySelectorAll('.stop')) {
+    const code = el.querySelector('.code').value.trim().toUpperCase();
+    const bus = el.querySelector('.bus').value.trim();
+    if (!ALNUM(code, 2, 10)) throw new Error('Código de paradero inválido: "' + code + '" (solo letras y números).');
+    if (bus && !ALNUM(bus, 1, 8)) throw new Error('Recorrido inválido: "' + bus + '" (solo letras y números).');
+    stops.push({ code, bus });
+  }
+  if (!stops.length) throw new Error('Agrega al menos un paradero.');
+  return { wifi: { ssid, pass }, stops };
+}
+
+// ---- Web Serial: líneas "CFG:{json}" ----------------------------------------
+let port = null, writer = null, reader = null;
+let waiters = [];            // promesas esperando el próximo mensaje CFG
+let readyResolve = null;
+
+function onLine(line) {
+  const i = line.indexOf('CFG:');
+  if (i < 0) { if (line.trim()) log(line); return; }
+  let msg;
+  try { msg = JSON.parse(line.slice(i + 4)); } catch { log(line); return; }
+  log('<- ' + JSON.stringify(msg).replace(/"pass":"[^"]*"/, '"pass":"***"'));
+  if (msg.event === 'ready' && readyResolve) { readyResolve(); readyResolve = null; }
+  if ('ok' in msg) { const w = waiters; waiters = []; w.forEach(f => f(msg)); }
+}
+
+async function readLoop() {
+  const dec = new TextDecoder();
+  let buf = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let n;
+      while ((n = buf.search(/\r?\n/)) >= 0) {
+        onLine(buf.slice(0, n));
+        buf = buf.slice(buf.indexOf('\n', n) + 1);
+      }
+      if (buf.length > 4096) buf = '';
+    }
+  } catch (e) { log('lectura terminada: ' + e.message); }
+}
+
+async function connect() {
+  if (port) return;
+  port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 115200 });
+  writer = port.writable.getWriter();
+  reader = port.readable.getReader();
+  // Abrir el puerto suele reiniciar la placa: se espera su mensaje "ready" (máx. 3,5 s).
+  const ready = new Promise(res => { readyResolve = res; setTimeout(res, 3500); });
+  readLoop();
+  await ready;
+}
+
+async function disconnect() {
+  try { await reader.cancel(); } catch {}
+  try { reader.releaseLock(); } catch {}
+  try { writer.releaseLock(); } catch {}
+  try { await port.close(); } catch {}
+  port = writer = reader = null;
+}
+
+function request(obj, timeoutMs = 6000) {
+  return new Promise(async (resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('La placa no respondió. ¿Está flasheada con este firmware?')), timeoutMs);
+    waiters.push(m => { clearTimeout(t); resolve(m); });
+    const text = JSON.stringify(obj);
+    log('-> ' + text.replace(/"pass":"[^"]*"/, '"pass":"***"'));
+    try { await writer.write(new TextEncoder().encode(text + '\n')); }
+    catch (e) { clearTimeout(t); reject(e); }
+  });
+}
+
+$('send').onclick = async () => {
+  say('');
+  let cfg;
+  try { cfg = buildConfig(); } catch (e) { say(e.message, 'err'); return; }
+  $('send').disabled = true;
+  try {
+    say('Conectando con la placa…');
+    await connect();
+    say('Enviando configuración…');
+    const r = await request(cfg);
+    if (!r.ok) throw new Error('La placa rechazó la configuración: ' + (r.error || 'error desconocido'));
+    say('Configuración guardada. La placa se está reiniciando y conectará a tu WiFi.', 'ok');
+    await new Promise(res => setTimeout(res, 500));
+    await disconnect();
+  } catch (e) {
+    say(e.message || String(e), 'err');
+    if (port) await disconnect();
+  } finally {
+    $('send').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
