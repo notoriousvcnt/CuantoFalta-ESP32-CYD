@@ -26,7 +26,7 @@
 #define POLL_SECONDS 30
 #endif
 
-static const char*    FW_VERSION  = "0.4";
+static const char*    FW_VERSION  = "0.5";
 static const uint8_t  SCHEMA_VER  = 2;          // versión del esquema de NVS
 static const int      MAX_STOPS   = 5;
 static const int      MAX_WIFI    = 5;
@@ -307,17 +307,39 @@ static void splash(const String& l1, const String& l2 = "", const String& l3 = "
   if (l3.length()) tft.drawString(l3, W / 2, H / 2 + 28, 2);
 }
 
+// ---- Diagnóstico de fallos -----------------------------------------------------
+// g_err guarda el motivo corto del último fallo (se muestra en pantalla); el detalle, junto con
+// la memoria libre y la señal WiFi, va por el puerto serie.
+static String g_err;
+
+static bool fail(const String& why, const String& detail = "") {
+  g_err = why;
+  Serial.printf("ERR %s%s%s | heap libre %u, bloque max %u, RSSI %d\n", why.c_str(),
+                detail.isEmpty() ? "" : " | ", detail.c_str(),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.RSSI());
+  return false;
+}
+
 // ---- HTTP mínimo ------------------------------------------------------------
 // HTTP/1.0 a propósito: el servidor no usa "chunked", el cuerpo se lee tal cual.
 static bool openGet(WiFiClientSecure& c, const String& path) {
   c.setInsecure();   // PoC: no valida el certificado
   c.setTimeout(10);  // segundos
-  if (!c.connect(HOST, 443)) return false;
+  uint32_t t0 = millis();
+  if (!c.connect(HOST, 443)) {
+    char eb[100] = {0};
+    int ec = c.lastError(eb, sizeof(eb));
+    return fail("no conecta con red.cl", String("TLS ") + ec + " " + eb + ", " + (millis() - t0) + " ms");
+  }
   c.print(String("GET ") + path + " HTTP/1.0\r\nHost: " + HOST +
           "\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n");
 
   String status = c.readStringUntil('\n');
-  if (!status.startsWith("HTTP/1.") || status.indexOf(" 200") < 0) return false;
+  status.trim();
+  if (status.isEmpty()) return fail("sin respuesta", String("tiempo agotado tras ") + (millis() - t0) + " ms");
+  if (!status.startsWith("HTTP/1.")) return fail("respuesta no HTTP", status);
+  int code = status.substring(9, 12).toInt();
+  if (code != 200) return fail(String("HTTP ") + code, status);
   while (c.connected()) {                        // saltar cabeceras
     String h = c.readStringUntil('\n');
     if (h == "\r" || h.length() == 0) break;
@@ -331,18 +353,21 @@ static uint32_t g_jwtAt = 0;
 
 static bool fetchToken(const String& stop, String& jwtOut) {
   WiFiClientSecure c;
+  uint32_t t0 = millis();
   if (!openGet(c, String("/planifica-tu-viaje/cuando-llega/?codsimt=") + stop)) return false;
 
   const char* key = "$jwt = '";
   const size_t klen = strlen(key);
-  size_t k = 0;
-  bool inside = false;
+  size_t k = 0, total = 0;
+  bool inside = false, timedOut = false;
   String b64;
-  uint32_t t0 = millis();
+  uint32_t t1 = millis();
 
-  while ((c.connected() || c.available()) && millis() - t0 < 20000) {
+  while (c.connected() || c.available()) {
+    if (millis() - t1 >= 20000) { timedOut = true; break; }
     if (!c.available()) { delay(1); continue; }
     char ch = (char)c.read();
+    total++;
     if (!inside) {
       if (ch == key[k]) { if (++k == klen) inside = true; }
       else k = (ch == key[0]) ? 1 : 0;
@@ -352,21 +377,25 @@ static bool fetchToken(const String& stop, String& jwtOut) {
     }
   }
   c.stop();
-  if (b64.isEmpty()) return false;
+  if (b64.isEmpty())
+    return fail(timedOut ? "token: tiempo agotado" : "token no encontrado",
+                String("leidos ") + total + " bytes en " + (millis() - t1) + " ms");
 
   unsigned char out[512];
   size_t olen = 0;
   int rc = mbedtls_base64_decode(out, sizeof(out) - 1, &olen,
                                  (const unsigned char*)b64.c_str(), b64.length());
-  if (rc != 0 || olen == 0) return false;
+  if (rc != 0 || olen == 0) return fail("token invalido", String("base64 rc ") + rc);
   out[olen] = 0;
   jwtOut = String((char*)out);
+  Serial.printf("token OK: %u bytes leidos, %lu ms en total\n", (unsigned)total, (unsigned long)(millis() - t0));
   return true;
 }
 
 // ---- Paso 2: predicción -----------------------------------------------------
 static bool fetchPrediction(const String& jwt, const String& stop, JsonDocument& doc) {
   WiFiClientSecure c;
+  uint32_t t0 = millis();
   if (!openGet(c, String("/predictorPlus/prediccion?t=") + jwt + "&codsimt=" + stop)) return false;
 
   JsonDocument filter;
@@ -382,11 +411,19 @@ static bool fetchPrediction(const String& jwt, const String& stop, JsonDocument&
 
   DeserializationError err = deserializeJson(doc, c, DeserializationOption::Filter(filter));
   c.stop();
-  if (err) { Serial.printf("JSON error: %s\n", err.c_str()); return false; }
-  return !doc["nomett"].isNull();
+  if (err) return fail(String("JSON: ") + err.c_str(), String("tras ") + (millis() - t0) + " ms");
+  if (doc["nomett"].isNull()) return fail("paradero invalido", stop);
+  Serial.printf("prediccion OK: %lu ms\n", (unsigned long)(millis() - t0));
+  return true;
 }
 
-// ---- "Entre 5 Y 9 min" -> "5-9 min"; "Mas de 56 min" -> ">56 min" ------------
+// ---- Texto de Red -> texto en pantalla ----------------------------------------
+// FMT-BEGIN
+// Códigos de respuesta de Red CON tiempos: 00 = próximos 2 buses; 01 = un solo bus (el segundo
+// viene vacío). Sin tiempos: 10 = no hay buses hacia el paradero; 40 = parada inhabilitada.
+static bool hasEta(const char* code) { return strcmp(code, "00") == 0 || strcmp(code, "01") == 0; }
+
+// "Entre 5 Y 9 min" -> "5-9 min"; "Mas de 56 min" -> ">56 min"; "En menos de 4 min" -> "<4 min"
 static String formatEta(const char* s) {
   if (!s || !*s) return "--";
   int a = -1, b = -1;
@@ -398,11 +435,12 @@ static String formatEta(const char* s) {
     } else p++;
   }
   if (a < 0) return strcasestr(s, "lleg") ? String("llegando") : String(s);
-  if (strncasecmp(s, "Menos", 5) == 0) return String("<") + a + " min";
-  if (strncasecmp(s, "Mas", 3) == 0)   return String(">") + a + " min";
+  if (strcasestr(s, "menos de")) return String("<") + a + " min";                // "(En) menos de N min"
+  if (strcasestr(s, "mas de") || strcasestr(s, "m\xC3\xA1s de")) return String(">") + a + " min";
   if (b >= 0) return String(a) + "-" + b + " min";
   return String(a) + " min";
 }
+// FMT-END
 
 // ---- Elegir qué servicios mostrar -------------------------------------------
 // MATCH-BEGIN
@@ -447,18 +485,21 @@ static void drawService(JsonObject s, int row) {
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   tft.drawString(s["destino"] | "", 4, y + 28, 2);           // destino
 
-  if (strcmp(s["codigorespuesta"] | "", "00") != 0) {        // 40 = inhabilitada, 10 = sin buses...
+  if (!hasEta(s["codigorespuesta"] | "")) {                  // 10 = sin buses, 40 = inhabilitada...
     tft.setTextColor(TFT_RED, TFT_BLACK);
     tft.setTextDatum(MR_DATUM);
     tft.drawString("sin datos", W - 4, y + 10, 2);
   } else {
+    const char* e1 = s["horaprediccionbus1"] | "";
+    const char* e2 = s["horaprediccionbus2"] | "";
     tft.setTextColor(TFT_GREEN, TFT_BLACK);
     tft.setTextDatum(MR_DATUM);
-    tft.drawString(formatEta(s["horaprediccionbus1"] | ""), W - 4, y + 10, 4);
-    tft.setTextColor(TFT_CYAN, TFT_BLACK);
-    tft.drawString(formatEta(s["horaprediccionbus2"] | ""), W - 4, y + 28, 2);
-    Serial.printf("%s -> %s: %s | %s\n", srv, s["destino"] | "",
-                  s["horaprediccionbus1"] | "", s["horaprediccionbus2"] | "");
+    tft.drawString(formatEta(e1), W - 4, y + 10, 4);
+    if (e2[0]) {                                              // con código 01 no hay segundo bus
+      tft.setTextColor(TFT_CYAN, TFT_BLACK);
+      tft.drawString(formatEta(e2), W - 4, y + 28, 2);
+    }
+    Serial.printf("%s -> %s: %s | %s\n", srv, s["destino"] | "", e1, e2);
   }
 }
 
@@ -503,7 +544,7 @@ static bool update() {
   const String stop = g_cfg.stops[g_cur].code;
   bool fresh = false;
   if (g_jwt.isEmpty() || millis() - g_jwtAt > TOKEN_TTL) {
-    if (!fetchToken(stop, g_jwt)) { Serial.println("No se pudo obtener el token"); return false; }
+    if (!fetchToken(stop, g_jwt)) return false;          // el motivo queda en g_err
     g_jwtAt = millis();
     fresh = true;
   }
@@ -515,6 +556,9 @@ static bool update() {
   }
   drawPrediction(doc);
   g_lastOk = millis();
+  g_err = "";
+  Serial.printf("OK %s (heap libre %u, bloque max %u)\n", stop.c_str(),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   return true;
 }
 
@@ -744,7 +788,8 @@ void loop() {
   if (force || millis() - lastTry >= POLL_MS) {
     lastTry = millis();
     statusLine("Actualizando...", TFT_YELLOW);
-    if (!update() && g_lastOk == 0) splash("Error de consulta", "reintentando");
+    if (!update() && g_lastOk == 0)
+      splash("Error de consulta", g_err, String("reintentando en ") + POLL_SECONDS + " s");
   }
 
   // Línea de estado: antigüedad del último dato bueno (1 vez por segundo)
@@ -752,8 +797,9 @@ void loop() {
     lastStatus = millis();
     uint32_t age = (millis() - g_lastOk) / 1000;
     bool stale = age > (uint32_t)POLL_SECONDS * 2;
-    statusLine(String(stale ? "SIN DATOS NUEVOS, hace " : "Actualizado hace ") + age + " s",
-               stale ? TFT_RED : TFT_DARKGREY);
+    String msg = String(stale ? "SIN DATOS, hace " : "Actualizado hace ") + age + " s";
+    if (stale && !g_err.isEmpty()) msg += String(": ") + g_err;      // por qué falla la consulta
+    statusLine(msg, stale ? TFT_RED : TFT_DARKGREY);
   }
   delay(20);
 }
