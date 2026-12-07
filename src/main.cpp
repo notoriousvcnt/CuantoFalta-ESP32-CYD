@@ -311,10 +311,12 @@ static void splash(const String& l1, const String& l2 = "", const String& l3 = "
 // g_err guarda el motivo corto del último fallo (se muestra en pantalla); el detalle, junto con
 // la memoria libre y la señal WiFi, va por el puerto serie.
 static String g_err;
+static String g_stop;            // paradero en consulta (solo para el log)
+static uint32_t g_lastReqAt = 0; // millis() de la petición anterior (solo para el log)
 
 static bool fail(const String& why, const String& detail = "") {
   g_err = why;
-  Serial.printf("ERR %s%s%s | heap libre %u, bloque max %u, RSSI %d\n", why.c_str(),
+  Serial.printf("ERR [%s] %s%s%s | heap libre %u, bloque max %u, RSSI %d\n", g_stop.c_str(), why.c_str(),
                 detail.isEmpty() ? "" : " | ", detail.c_str(),
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (int)WiFi.RSSI());
   return false;
@@ -326,17 +328,30 @@ static bool openGet(WiFiClientSecure& c, const String& path) {
   c.setInsecure();   // PoC: no valida el certificado
   c.setTimeout(10);  // segundos
   uint32_t t0 = millis();
+  uint32_t sincePrev = g_lastReqAt ? (t0 - g_lastReqAt) : 0;  // log: segundos desde la petición anterior
+  g_lastReqAt = t0;
   if (!c.connect(HOST, 443)) {
     char eb[100] = {0};
     int ec = c.lastError(eb, sizeof(eb));
-    return fail("no conecta con red.cl", String("TLS ") + ec + " " + eb + ", " + (millis() - t0) + " ms");
+    return fail("no conecta con red.cl", String("TLS ") + ec + " " + eb + ", " + (millis() - t0) + " ms, desde la peticion anterior " + sincePrev + " ms");
   }
-  c.print(String("GET ") + path + " HTTP/1.0\r\nHost: " + HOST +
-          "\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n");
+  c.setTimeout(10);  // segundos; después de connect() para que llegue al socket (antes no se aplicaba y la lectura cortaba a 1 s)
+  uint32_t tConn = millis() - t0;
+  String req = String("GET ") + path + " HTTP/1.0\r\nHost: " + HOST +
+               "\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n";
+  size_t sent = c.print(req);
 
+  uint32_t tRead = millis();
   String status = c.readStringUntil('\n');
   status.trim();
-  if (status.isEmpty()) return fail("sin respuesta", String("tiempo agotado tras ") + (millis() - t0) + " ms");
+  if (status.isEmpty()) {
+    char eb[100] = {0};
+    int ec = c.lastError(eb, sizeof(eb));
+    return fail("sin respuesta",
+                String("conexion ") + tConn + " ms, lectura vacia tras " + (millis() - tRead) + " ms (limite 10000)" +
+                ", enviado " + sent + "/" + req.length() + ", conectado " + (c.connected() ? "si" : "no") +
+                ", TLS " + ec + " " + eb + ", desde la peticion anterior " + sincePrev + " ms");
+  }
   if (!status.startsWith("HTTP/1.")) return fail("respuesta no HTTP", status);
   int code = status.substring(9, 12).toInt();
   if (code != 200) return fail(String("HTTP ") + code, status);
@@ -542,6 +557,7 @@ static uint32_t g_lastOk = 0;     // millis() de la última consulta exitosa (0 
 
 static bool update() {
   const String stop = g_cfg.stops[g_cur].code;
+  g_stop = stop;
   bool fresh = false;
   if (g_jwt.isEmpty() || millis() - g_jwtAt > TOKEN_TTL) {
     if (!fetchToken(stop, g_jwt)) return false;          // el motivo queda en g_err
@@ -551,6 +567,7 @@ static bool update() {
   JsonDocument doc;
   if (!fetchPrediction(g_jwt, stop, doc)) {
     if (fresh) return false;                 // el token era nuevo: error real
+    Serial.printf("token descartado (edad %lu s), pido uno nuevo\n", (unsigned long)((millis() - g_jwtAt) / 1000));
     g_jwt = "";                              // token vencido o rechazado: reintentar con uno nuevo
     return update();
   }
