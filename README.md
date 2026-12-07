@@ -147,7 +147,7 @@ Reglas: de 1 a 5 redes (SSID de 1 a 32 caracteres; clave de hasta 63); de 1 a 5 
 
 1. En el repo: *Settings → Pages → Source = GitHub Actions*.
 2. El workflow corre al hacer push a `main` (o manualmente con *Run workflow*).
-3. Abre la página (`https://notoriousvcnt.github.io/CuantoFalta-ESP32-CYD/`) en **Chrome o Edge** (escritorio o Android), conecta la placa por USB, pulsa *Flashear firmware* y luego completa el formulario.
+3. Abre la página (<https://notoriousvcnt.github.io/CuantoFalta-ESP32-CYD/>) en **Chrome o Edge** (escritorio o Android), conecta la placa por USB, pulsa *Flashear firmware* y luego completa el formulario.
 
 ## Desarrollo local
 
