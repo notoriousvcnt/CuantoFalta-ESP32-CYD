@@ -23,7 +23,8 @@ El ESP32 consulta directamente el backend de "Cuándo llega" de red.cl, sin inte
 - **OTA sin contraseña:** aceptable para uso personal en red doméstica; cualquiera en la misma WiFi podría reflashear la placa.
 - **Interacción:** un toque corto cambia al siguiente paradero. Mantener pulsado 2 s abre el portal de configuración (también mientras la placa busca WiFi).
 - **Portal de configuración en la placa:** crea la red WiFi `CuantoFalta-Config` con una clave aleatoria que se muestra en la pantalla, y sirve el formulario en `http://192.168.4.1`. Se cierra al guardar, con un toque, o a los 5 min sin actividad, y la placa se reinicia. El formulario no se rellena con los datos actuales.
-- **Fallos:** si falla la consulta o el WiFi, se muestra el último ETA con su antigüedad (guardado en RAM).
+- **Fallos:** si falla la consulta o el WiFi, se muestra el último ETA con su antigüedad (guardado en RAM). Sin ningún dato todavía, la pantalla muestra "Error de consulta" con el motivo (por ejemplo `HTTP 400`, `no conecta con red.cl`, `sin respuesta`, `token no encontrado`, `JSON: ...`); con un dato viejo, el motivo aparece en la línea de estado. Cada fallo se registra por serie con detalle, memoria libre y señal WiFi.
+- **Tiempos de Red:** los códigos `00` (próximos 2 buses) y `01` (un solo bus; el segundo viene vacío y no se dibuja) traen tiempos. `10` (no hay buses hacia el paradero) y `40` (parada inhabilitada) se muestran como `sin datos`. Los textos se convierten así: `Entre 5 Y 9 min` → `5-9 min`, `Mas de 56 min` → `>56 min`, `En menos de 4 min` → `<4 min`.
 
 ## Diagrama de flujo
 
@@ -133,7 +134,7 @@ También se aceptan los formatos antiguos: una sola red en `"wifi":{"ssid":"..",
 Salida: líneas que empiezan con `CFG:` seguidas de JSON (el resto del puerto serie son logs de depuración).
 
 ```
-CFG:{"event":"ready","fw":"0.4","schema":2}      al arrancar
+CFG:{"event":"ready","fw":"0.5","schema":2}      al arrancar
 CFG:{"ok":true,"restart":true}                    configuración guardada; la placa se reinicia
 CFG:{"ok":false,"error":"..."}                    configuración rechazada
 ```
@@ -161,7 +162,7 @@ Si la pantalla sale en blanco o con colores raros, ajusta el driver o agrega `-D
 
 ## Estado
 
-Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈16 %, flash ≈78 % de la partición de app):
+Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈16 %, flash ≈78 % de la partición de app; firmware 0.5):
 
 - WiFi, consulta a Red y pantalla.
 - Configuración en NVS con `schema_ver`, y protocolo serie con validación.
@@ -169,12 +170,13 @@ Implementado (compila con PlatformIO, `espressif32@6.13.0`; RAM ≈16 %, flash �
 - Hasta 5 paraderos, cada uno con hasta 5 recorridos (coincidencia exacta), visibles en la misma pantalla (4 filas y "+N mas").
 - Cambio de paradero con un toque (usa solo la línea PENIRQ del táctil).
 - Portal de configuración en la placa (mantener pulsado 2 s).
+- Diagnóstico de fallos de consulta en pantalla y por serie; códigos `00` y `01` con tiempos y `En menos de N min` como `<N min` (v0.5).
 - OTA sin contraseña.
 - Página de flasheo y configuración, y workflow de publicación.
 
 **Probado en la placa (v0.2):** pantalla, WiFi, consulta real a Red, toque, configuración desde la web, flasheo con ESP Web Tools, OTA y publicación en GitHub Pages.
 
-**v0.3 y v0.4:** probados en el computador, no en la placa. Con un `Preferences` simulado y el código real extraído de `main.cpp`: migración v1→v2 del NVS, guardado/carga, validación de la configuración (formatos nuevo y antiguos, límites y errores) y filtro de recorridos (exacto, orden, dos sentidos, `item` como objeto único). Las páginas (USB y portal) se probaron en Chromium con un puerto serie y un servidor simulados, y el JSON del portal se pasó por el validador del firmware.
+**v0.3 a v0.5:** probados en el computador, no en la placa. Con un `Preferences` simulado y el código real extraído de `main.cpp`: migración v1→v2 del NVS, guardado/carga, validación de la configuración (formatos nuevo y antiguos, límites y errores) filtro de recorridos (exacto, orden, dos sentidos, `item` como objeto único) y formato de tiempos con respuestas reales de dos paraderos. Las páginas (USB y portal) se probaron en Chromium con un puerto serie y un servidor simulados, y el JSON del portal se pasó por el validador del firmware.
 **Falta probar en la placa:** selección de red WiFi, portal de configuración (red propia, clave en pantalla, formulario desde un celular, pulsación larga de 2 s y su convivencia con el toque corto), varios recorridos en pantalla y la actualización de una placa ya configurada con una versión anterior.
 
 Pendiente: validación del certificado TLS (hoy `setInsecure`; en pausa; requeriría fijar el CA raíz de `www.red.cl` y sincronizar la hora por NTP).

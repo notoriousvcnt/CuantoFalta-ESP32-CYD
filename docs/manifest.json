@@ -1,6 +1,6 @@
 {
   "name": "CuantoFalta ESP32-CYD",
-  "version": "0.4",
+  "version": "0.5",
   "new_install_prompt_erase": false,
   "builds": [
     {
